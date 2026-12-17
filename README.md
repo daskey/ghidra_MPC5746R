@@ -37,6 +37,10 @@ separate files:
       when 1 bits are shifted out of a negative value
     - `se_bctr` and `se_bctrl` go to CTR as is, so calls through function pointers do not
       decompile as `(*(code *)((uint)p & 0xfffffffe))()`
+    - `e_lmw` and `e_stmw` from r0 or r1 decode with the C++ SLEIGH library (pypcode) as
+      well: Ghidra's tables nest a subtable per register, 32 deep from r0 or r1, one more
+      than that library resolves, so "e_stmw r0", which stores all 32 registers, did not
+      decode there
 - `ppc_32_e200.pspec`: e200z4 SPR names (`MCSRR0`, `DSRR0`, `MAS0`-`MAS3`, `MPU0CSR0`,
   `L1CSR0`, `HID0`, ...), VLE decoding everywhere, and which of Ghidra's analyzers run.
   SPRs that the hardware changes between accesses (timebase, DEC, DBSR, TSR, MCSR,

@@ -281,6 +281,42 @@ macro vleShiftRightAlgebraic(rx, n) {
 	cr0flags(D);
 }
 
+# e_lmw and e_stmw from r0 or r1. Ghidra's tables nest a subtable for each register
+# (LDMR31 builds LDMR30, and so on down to LDMR0), 32 deep below the instruction from r0
+# or r1. Ghidra's own decoder takes that; the C++ SLEIGH library, which pypcode uses, stops
+# at 31 (MAX_DEPTH in context.hh), so these forms did not decode there, though firmware
+# stores all 32 registers with "e_stmw r0" on interrupt entry and at start-up. The registers
+# are listed here instead, in the same order and with the same macros. BITS_21_25 makes
+# these more specific than Ghidra's constructors, which still decode r2 to r31.
+:e_lmw D,d8PlusRaOrZeroAddress	is $(ISVLE) & OP=6 & XOP_8_VLE=8 & D & BITS_21_25=0 & d8PlusRaOrZeroAddress {
+	tea = d8PlusRaOrZeroAddress;
+	loadReg(r0);  loadReg(r1);  loadReg(r2);  loadReg(r3);  loadReg(r4);  loadReg(r5);  loadReg(r6);  loadReg(r7);
+	loadReg(r8);  loadReg(r9);  loadReg(r10); loadReg(r11); loadReg(r12); loadReg(r13); loadReg(r14); loadReg(r15);
+	loadReg(r16); loadReg(r17); loadReg(r18); loadReg(r19); loadReg(r20); loadReg(r21); loadReg(r22); loadReg(r23);
+	loadReg(r24); loadReg(r25); loadReg(r26); loadReg(r27); loadReg(r28); loadReg(r29); loadReg(r30); loadReg(r31);
+}
+:e_lmw D,d8PlusRaOrZeroAddress	is $(ISVLE) & OP=6 & XOP_8_VLE=8 & D & BITS_21_25=1 & d8PlusRaOrZeroAddress {
+	tea = d8PlusRaOrZeroAddress;
+	              loadReg(r1);  loadReg(r2);  loadReg(r3);  loadReg(r4);  loadReg(r5);  loadReg(r6);  loadReg(r7);
+	loadReg(r8);  loadReg(r9);  loadReg(r10); loadReg(r11); loadReg(r12); loadReg(r13); loadReg(r14); loadReg(r15);
+	loadReg(r16); loadReg(r17); loadReg(r18); loadReg(r19); loadReg(r20); loadReg(r21); loadReg(r22); loadReg(r23);
+	loadReg(r24); loadReg(r25); loadReg(r26); loadReg(r27); loadReg(r28); loadReg(r29); loadReg(r30); loadReg(r31);
+}
+:e_stmw S,d8PlusRaOrZeroAddress	is $(ISVLE) & OP=6 & XOP_8_VLE=9 & S & BITS_21_25=0 & d8PlusRaOrZeroAddress {
+	tea = d8PlusRaOrZeroAddress;
+	storeReg(r0);  storeReg(r1);  storeReg(r2);  storeReg(r3);  storeReg(r4);  storeReg(r5);  storeReg(r6);  storeReg(r7);
+	storeReg(r8);  storeReg(r9);  storeReg(r10); storeReg(r11); storeReg(r12); storeReg(r13); storeReg(r14); storeReg(r15);
+	storeReg(r16); storeReg(r17); storeReg(r18); storeReg(r19); storeReg(r20); storeReg(r21); storeReg(r22); storeReg(r23);
+	storeReg(r24); storeReg(r25); storeReg(r26); storeReg(r27); storeReg(r28); storeReg(r29); storeReg(r30); storeReg(r31);
+}
+:e_stmw S,d8PlusRaOrZeroAddress	is $(ISVLE) & OP=6 & XOP_8_VLE=9 & S & BITS_21_25=1 & d8PlusRaOrZeroAddress {
+	tea = d8PlusRaOrZeroAddress;
+	               storeReg(r1);  storeReg(r2);  storeReg(r3);  storeReg(r4);  storeReg(r5);  storeReg(r6);  storeReg(r7);
+	storeReg(r8);  storeReg(r9);  storeReg(r10); storeReg(r11); storeReg(r12); storeReg(r13); storeReg(r14); storeReg(r15);
+	storeReg(r16); storeReg(r17); storeReg(r18); storeReg(r19); storeReg(r20); storeReg(r21); storeReg(r22); storeReg(r23);
+	storeReg(r24); storeReg(r25); storeReg(r26); storeReg(r27); storeReg(r28); storeReg(r29); storeReg(r30); storeReg(r31);
+}
+
 # ---- Saturated math (e200z425 rev 2, MPC5746R) ----------------------------------
 # Not in any public manual or in GNU binutils. Encodings and semantics were derived from
 # production MPC5746R firmware and checked against IDA Pro; see Ghidra PR #8829.
