@@ -4,10 +4,11 @@
 <processor_spec>
   <properties>
     <property key="addressesDoNotAppearDirectlyInCode" value="true"/>
-    <!-- No emulateInstructionStateModifierClass: Ghidra's PPCEmulateInstructionStateModifier
-         only adds AltiVec vperm, which the e200 lacks, and is in the stock PowerPC module,
-         without which the emulator refused to start for this language. -->
-    <property key="useropLibs" value="ppc"/>
+    <!-- What the p-code operations of system instructions do in Ghidra's p-code emulators:
+         this extension's E200PcodeUseropLibraryFactory. Ghidra's "ppc" library only adds
+         AltiVec vperm, which the e200 lacks. No emulateInstructionStateModifierClass: the
+         deprecated emulator it serves is not supported. -->
+    <property key="useropLibs" value="mpc5746r.e200"/>
     <!-- Replaced by the constant propagation of this extension's PowerPC e200 analyzer.
          Ghidra runs the Basic one for processors that no other claims, and without the
          stock PowerPC module it would repeat the same constant propagation. -->

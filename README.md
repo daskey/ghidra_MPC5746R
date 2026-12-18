@@ -53,6 +53,8 @@ separate files:
   than XER, LR, CTR and SPEFSCR are global state of the core, so the decompiler shows them as
   globals (`tbl[PIR & 0xffff]`, `(MSR >> 0xf & 1) != 0`, `SPRG0 = x`) instead of `in_PIR`
   inputs, and keeps writes to them.
+- `E200PcodeUseropLibraryFactory.java`: what the p-code operations of system instructions do
+  in Ghidra's p-code emulators (see [Emulation](#emulation)).
 - `data/patterns/e200_VLE_patterns.xml`: VLE function start patterns (the prologues
   `se_mflr r0; se_stw r0,4(r1)`, `e_stwu r1,-X(r1)`, ... after returns, branches, padding
   or erased flash), used instead of Ghidra's classic PowerPC patterns, which VLE code does
@@ -179,8 +181,12 @@ each with an option:
   function. A pointer target within 8 bytes of the code, or inside it, that is no function
   says the bytes are data: the values of a table that a table of structures points to one by
   one (`04 04 00 04`) decode as code too; so does code that writes a register compiled code
-  keeps (r2, r13, r14-r31) without a stack frame to save it in. Each function these rules
-  find gets an analysis bookmark.
+  keeps (r2, r13, r14-r31) without a stack frame to save it in. Code that analysis has
+  already decoded outside every function, right after a return or unconditional branch (or
+  after the halfword of padding, `se_nop`, `0000` or erased, that aligns it to a word), needs
+  no column and may write any register: a word that points to it is enough, as for the
+  hand-written core self-test routines, which only a table of the routines and their expected
+  signatures points to. Each function these rules find gets an analysis bookmark.
 - **Calling conventions for kept registers** (`E200KeptRegisters.java`): e200 compilers
   know which volatile registers (r0, r3-r12) the functions they compile change, and keep
   values in the others across calls, which the decompiler showed as `extraout_` variables.
@@ -351,7 +357,9 @@ functions, runs the parts below in rounds and logs what they did:
   instructions that lie between data, apart from those with a label of the user's or of
   analysis (an interrupt vector), and the "Found Code" bookmarks where data replaced code.
   Runs next to code stay: the targets of computed branches, as an unrolled compare loop
-  entered in the middle, and the functions whose address code takes.
+  entered in the middle, and the functions whose address code takes. A run of instructions
+  of no function that holds an `se_illegal`, the halfword 0, which compiled code never holds,
+  is data wherever it lies and is cleared too, unless code outside the run flows into it.
 - **Pointers to functions** (`E200FunctionPointers.java`): a pointer in flash, an element of
   an array of pointers or a pointer field of a structure whose values are all entry points of
   functions (or null) gets a pointer to a function definition: the functions' signature where
@@ -429,14 +437,14 @@ decompiled, per image:
 
 | | Mean | Range |
 |---|---|---|
-| Functions | 14,577 | 14,051-15,062 |
-| Instructions | 444,433 | 418,809-463,180 |
+| Functions | 14,581 | 14,055-15,066 |
+| Instructions | 444,407 | 418,783-463,154 |
 | Decompiler failures | 0 | 0 |
-| Functions with decompiler warnings | 93 | 90-96 |
+| Functions with decompiler warnings | 94 | 91-97 |
 | Functions with `undefined` in their signature | 31 | 31 |
-| Functions with `extraout_` variables | 31 | 30-31 |
+| Functions with `extraout_` variables | 32 | 31-32 |
 | `undefinedN` in the C | 1,320 | 1,314-1,325 |
-| `DAT_` references in the C | 444 | 435-454 |
+| `DAT_` references in the C | 445 | 436-455 |
 | Pointer casts in the C | 4,312 | 4,112-4,448 |
 | Calls through `(code *)` casts | 31 | 31 |
 | Analysis time (2 CPUs) | 289 s | 270 s-309 s |
@@ -519,8 +527,47 @@ the Ghidra release whose PowerPC files are included.
 - LSP (see the header of `e200_lsp.sinc`): signed-by-unsigned multiplies treat rA as
   signed; circular buffer indexes wrap at the end of the buffer; exceptions are not
   modelled.
-- Decorated storage, cache bypass and MPU instructions are opaque p-code operations.
+- System instructions (MSR[EE] writes, interrupt returns, barriers, caches, the MPU,
+  decorated storage, traps and system calls) are named p-code operations, which the
+  decompiler shows as calls. What they do in Ghidra's p-code emulators is in
+  [Emulation](#emulation).
 - `se_bctr` and `se_bctrl` do not clear bit 0 of CTR.
+
+## Emulation
+
+Ghidra's p-code emulators (`PcodeEmulator`, the Debugger's emulator and the JIT emulator)
+run the SLEIGH semantics and, for the named p-code operations (userops) of system
+instructions, the userop library of the language. The processor specification names this
+extension's, `mpc5746r.e200` (`E200PcodeUseropLibraryFactory.java`). Without it the
+emulators stop at the first `wrteei`, `se_isync` or `eieio`, which firmware runs often.
+With it:
+
+- `wrtee` and `wrteei` write MSR[EE]; an interrupt return sets the MSR from SRR1, CSRR1,
+  DSRR1, MCSRR1 or GSRR1.
+- Barriers, synchronisation and cache instructions change nothing the emulator holds, since
+  its memory is always coherent; `dcbz` clears its 32-byte line. `icblq.` answers from the
+  locks `icbtls` and `icblc` set and clear.
+- `mpuwe` writes the MPU entry that MAS0 selects (by SEL, INST, SHD and ESEL) and `mpure`
+  reads it back into MAS0-MAS3. MPU0CSR0[MPUFI] does not invalidate entries and accesses
+  are not checked against them.
+- Decorated loads and stores access memory at rB with the instruction's size. The
+  decoration in rA asks the target device for a further operation (load-and-set, for
+  example), which is not modelled: a load returns the value in memory, as the device does,
+  and leaves it there.
+- `mtpmr` and `mfpmr` write and read the performance monitor registers; counters do not
+  count.
+- `efscfh` and `efscth` convert between single precision and IEEE binary16, rounding to
+  nearest even. The EFPU2 rules for values outside the normal binary16 range were not
+  available to check.
+- A system call, `se_illegal`, `wait`, a trap whose condition holds, and the instructions
+  the e200z4 does not implement (TLB instructions, since the core has an MPU, and `lswx`
+  and `stswx`) stop the emulator with a software interrupt (`emu_swi`). Resuming continues
+  with the next instruction and the destination register unchanged. The emulator does not
+  take interrupts: SRR0, SRR1 and the MSR are left as they were.
+
+The deprecated emulator behind `EmulatorHelper` does not use userop libraries, and this
+extension gives it nothing for these instructions. `tools/userop_test/` checks the library
+in the `PcodeEmulator`.
 
 ## Maintenance
 
@@ -531,6 +578,7 @@ the Ghidra release whose PowerPC files are included.
 | `tools/gen_lsp.py [--check]` | Generate `e200_lsp.sinc` from `tools/lsp_opcodes.txt` |
 | `tools/lsp_test/` | Emulator tests of the LSP semantics |
 | `tools/vle_test/` | Emulator tests of the VLE integer, branch, load/store and EFPU2 semantics |
+| `tools/userop_test/` | Emulator tests of the userop library (system instructions) |
 
 The tools are not part of the extension zip. `E200ConstantPropagation.java` is derived from
 Ghidra's `PowerPCAddressAnalyzer.java`; when syncing, check that file for changes worth

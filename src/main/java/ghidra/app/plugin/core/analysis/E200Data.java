@@ -408,6 +408,62 @@ final class E200Data {
 	}
 
 	/**
+	 * Clears the runs of stray instructions (see {@link #stray}) that hold {@code se_illegal},
+	 * wherever they lie: compiled code holds no {@code se_illegal}, the halfword 0, so the
+	 * bytes are data that a pointer or an address formed in code led analysis to decode, as
+	 * the values of a table. A run here is the instructions of no function that follow each
+	 * other by falling through, with no symbol of the user's or of analysis; one that code
+	 * outside it flows to stays. The "Found Code" bookmarks in the runs go too. Returns how
+	 * many instructions were cleared.
+	 */
+	static int clearIllegalRuns(Program program, TaskMonitor monitor) throws CancelledException {
+		Listing listing = program.getListing();
+		SymbolTable symbols = program.getSymbolTable();
+		List<List<Instruction>> runs = new ArrayList<>();
+		List<Instruction> run = new ArrayList<>();
+		for (Instruction i : listing.getInstructions(true)) {
+			monitor.checkCancelled();
+			boolean loose = listing.getFunctionContaining(i.getAddress()) == null;
+			if (!run.isEmpty() &&
+				(!loose || !i.getAddress().equals(run.get(run.size() - 1).getFallThrough()))) {
+				keepIllegal(runs, run);
+				run = new ArrayList<>();
+			}
+			if (loose) {
+				run.add(i);
+			}
+		}
+		keepIllegal(runs, run);
+		int cleared = 0;
+		for (List<Instruction> r : runs) {
+			monitor.checkCancelled();
+			boolean clearable = true;
+			for (Instruction i : r) {
+				Symbol primary = symbols.getPrimarySymbol(i.getAddress());
+				clearable &= (primary == null || primary.getSource() == SourceType.DEFAULT) &&
+					!symbols.isExternalEntryPoint(i.getAddress()) && stray(program, i);
+			}
+			if (!clearable) {
+				continue;
+			}
+			AddressSet range =
+				new AddressSet(r.get(0).getAddress(), r.get(r.size() - 1).getMaxAddress());
+			listing.clearCodeUnits(range.getMinAddress(), range.getMaxAddress(), false);
+			program.getBookmarkManager()
+					.removeBookmarks(range, BookmarkType.ANALYSIS, "Found Code", monitor);
+			cleared += r.size();
+		}
+		return cleared;
+	}
+
+	/** Keeps a run of instructions that holds one compiled code never holds */
+	private static void keepIllegal(List<List<Instruction>> runs, List<Instruction> run) {
+		if (run.stream().anyMatch(E200CodeGaps::never)) {
+			runs.add(run);
+		}
+	}
+
+	/**
 	 * Whether an integer of {@code length} bytes at {@code offset} in a structure covers whole
 	 * fields that are integers or undefined, as a halfword that code writes over a byte and
 	 * its complement does
