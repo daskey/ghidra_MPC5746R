@@ -1,0 +1,401 @@
+From 9fc388f3114376463e8c47e5dfeabee1b11aad6d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 23:07:58 +0000
+Subject: [PATCH 5/6] JIT: float conversions, rounding and predicates as the
+ interpreter does
+
+- INT2FLOAT treated its input as unsigned, so a negative input narrower
+  than its JVM type (e.g., a 2-byte -1) became a large positive value.
+  The input is signed, as in the interpreter.
+- TRUNC to a 4-byte output used f2i or d2i, which saturate (3e9 gave
+  0x7fffffff). It now truncates to a long and keeps the low 32 bits, as
+  the interpreter does.
+- ROUND of a float added 0.5 in float precision, where the sum can round
+  up: 0.49999997f + 0.5f is 1.0f, so it rounded to 1. The float path now
+  rounds in double, where the sum is exact, as the interpreter does.
+- A float or double predicate was compared with 0.0, which takes -0.0
+  for false. Its raw bits are now tested, as in the interpreter.
+- A float or double could not be converted to or from an integer of
+  another size: the conversions asserted that the sizes matched, and a
+  float or double variable had no conversion from a multi-precision
+  operand.
+
+Tests: testCBranchOpGenFloatPredicate and testFloatInt2FloatOpGenNarrow;
+new cases in testFloatTruncOpGen (3e9, -3e9) and testFloatRoundOpGen
+(0.49999997, 8388609).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../pcode/emu/jit/alloc/DoubleVarAlloc.java   |  13 +-
+ .../pcode/emu/jit/alloc/FloatVarAlloc.java    |  13 +-
+ .../emu/jit/gen/op/FloatInt2FloatOpGen.java   |   8 +-
+ .../pcode/emu/jit/gen/op/FloatRoundOpGen.java |  10 +-
+ .../pcode/emu/jit/gen/op/FloatTruncOpGen.java |   6 +-
+ .../ghidra/pcode/emu/jit/gen/opnd/Opnd.java   |  16 +--
+ .../gen/AbstractToyJitCodeGeneratorTest.java  | 124 +++++++++++++++++-
+ 7 files changed, 157 insertions(+), 33 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/DoubleVarAlloc.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/DoubleVarAlloc.java
+index b515de4c1d..75ff025759 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/DoubleVarAlloc.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/DoubleVarAlloc.java
+@@ -17,8 +17,7 @@ package ghidra.pcode.emu.jit.alloc;
+ 
+ import ghidra.pcode.emu.jit.analysis.JitType.*;
+ import ghidra.pcode.emu.jit.gen.JitCodeGenerator;
+-import ghidra.pcode.emu.jit.gen.opnd.Opnd.Ext;
+-import ghidra.pcode.emu.jit.gen.opnd.Opnd.MpToStackConv;
++import ghidra.pcode.emu.jit.gen.opnd.Opnd.*;
+ import ghidra.pcode.emu.jit.gen.util.Emitter;
+ import ghidra.pcode.emu.jit.gen.util.Emitter.Ent;
+ import ghidra.pcode.emu.jit.gen.util.Emitter.Next;
+@@ -44,16 +43,18 @@ public record DoubleVarAlloc(JvmLocal<TDouble, DoubleJitType> local, DoubleJitTy
+ 
+ 	@Override
+ 	public MpToStackConv<TInt, IntJitType, MpIntJitType, TDouble, DoubleJitType> getConvToStack() {
+-		throw new AssertionError();
++		return MpIntToDouble.INSTANCE;
+ 	}
+ 
+ 	@Override
+ 	public <N extends Next> Emitter<Ent<N, TInt>> genLoadToBool(Emitter<N> em,
+ 			JitCodeGenerator<?> gen) {
++		// Test the raw bits, as the interpreter does: any set bit is true.
++		// A double comparison would take -0.0 for false.
+ 		return em
+-				.emit(this::genLoadToStack, gen, type, Ext.ZERO)
+-				.emit(Op::ldc__d, 0.0)
+-				.emit(Op::dcmpl); // So long as lsb is set, it's true
++				.emit(this::genLoadToStack, gen, LongJitType.I8, Ext.ZERO)
++				.emit(Op::ldc__l, 0)
++				.emit(Op::lcmp); // Outputs -1, 0, or 1. So long as lsb is set, it's true.
+ 	}
+ 
+ 	@Override
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/FloatVarAlloc.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/FloatVarAlloc.java
+index 837f1723e3..0f493365d8 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/FloatVarAlloc.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/FloatVarAlloc.java
+@@ -17,8 +17,8 @@ package ghidra.pcode.emu.jit.alloc;
+ 
+ import ghidra.pcode.emu.jit.analysis.JitType.*;
+ import ghidra.pcode.emu.jit.gen.JitCodeGenerator;
+-import ghidra.pcode.emu.jit.gen.opnd.Opnd.Ext;
+-import ghidra.pcode.emu.jit.gen.opnd.Opnd.MpToStackConv;
++import ghidra.pcode.emu.jit.gen.opnd.Opnd;
++import ghidra.pcode.emu.jit.gen.opnd.Opnd.*;
+ import ghidra.pcode.emu.jit.gen.util.Emitter;
+ import ghidra.pcode.emu.jit.gen.util.Emitter.Ent;
+ import ghidra.pcode.emu.jit.gen.util.Emitter.Next;
+@@ -44,16 +44,17 @@ public record FloatVarAlloc(JvmLocal<TFloat, FloatJitType> local, FloatJitType t
+ 
+ 	@Override
+ 	public MpToStackConv<TInt, IntJitType, MpIntJitType, TFloat, FloatJitType> getConvToStack() {
+-		throw new AssertionError();
++		return MpIntToFloat.INSTANCE;
+ 	}
+ 
+ 	@Override
+ 	public <N extends Next> Emitter<Ent<N, TInt>> genLoadToBool(Emitter<N> em,
+ 			JitCodeGenerator<?> gen) {
++		// Test the raw bits, as the interpreter does: any set bit is true.
++		// A float comparison would take -0.0 for false.
+ 		return em
+-				.emit(this::genLoadToStack, gen, type, Ext.ZERO)
+-				.emit(Op::ldc__f, 0.0f)
+-				.emit(Op::fcmpl); // So long as lsb is set, it's true
++				.emit(this::genLoadToStack, gen, IntJitType.I4, Ext.ZERO)
++				.emit(Opnd::intToBool);
+ 	}
+ 
+ 	@Override
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatInt2FloatOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatInt2FloatOpGen.java
+index 0c43059d88..76a9aa0d9c 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatInt2FloatOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatInt2FloatOpGen.java
+@@ -41,9 +41,15 @@ public enum FloatInt2FloatOpGen implements FloatConvertUnOpGen<JitFloatInt2Float
+ 	/** The generator singleton */
+ 	GEN;
+ 
++	/**
++	 * {@inheritDoc}
++	 * <p>
++	 * The input is a signed integer, as the interpreter treats it. This matters for inputs smaller
++	 * than the JVM type that holds them, e.g., a 2-byte input to {@code i2f}.
++	 */
+ 	@Override
+ 	public boolean isSigned() {
+-		return false; // TODO: Is it signed? Test to figure it out.
++		return true;
+ 	}
+ 
+ 	@Override
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatRoundOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatRoundOpGen.java
+index aea3c9ada7..c7b2a28db5 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatRoundOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatRoundOpGen.java
+@@ -44,13 +44,13 @@ public enum FloatRoundOpGen implements FloatOpUnOpGen<JitFloatRoundOp> {
+ 	@Override
+ 	public <N1 extends Next, N0 extends Ent<N1, TFloat>> Emitter<Ent<N1, TFloat>>
+ 			opForFloat(Emitter<N0> em) {
++		/**
++		 * Add the half in double precision, where the sum is exact. A float sum can round up,
++		 * e.g., 0.49999997f + 0.5f is 1.0f, so its floor would be 1 rather than 0.
++		 */
+ 		return em
+-				.emit(Op::ldc__f, 0.5f)
+-				.emit(Op::fadd)
+ 				.emit(Op::f2d)
+-				.emit(Op::invokestatic, T_MATH, "floor", MDESC_$DOUBLE_UNOP, false)
+-				.step(Inv::takeArg)
+-				.step(Inv::ret)
++				.emit(this::opForDouble)
+ 				.emit(Op::d2f);
+ 	}
+ 
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatTruncOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatTruncOpGen.java
+index 05efe797bb..9a1b20be40 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatTruncOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/FloatTruncOpGen.java
+@@ -54,13 +54,15 @@ public enum FloatTruncOpGen implements FloatConvertUnOpGen<JitFloatTruncOp> {
+ 		JitType outType = gen.resolveType(op.out(), op.type());
+ 		return new LiveOpResult(switch (uType) {
+ 			case FloatJitType ut -> switch (outType) {
+-				case IntJitType ot -> gen(em, localThis, gen, op, ut, ot, Op::f2i, scope);
++				case IntJitType ot -> gen(em, localThis, gen, op, ut, ot,
++					e -> Op.l2i(Op.f2l(e)), scope);
+ 				case LongJitType ot -> gen(em, localThis, gen, op, ut, ot, Op::f2l, scope);
+ 				case MpIntJitType ot -> TODO("Float->MpInt");
+ 				default -> throw new AssertionError();
+ 			};
+ 			case DoubleJitType ut -> switch (outType) {
+-				case IntJitType ot -> gen(em, localThis, gen, op, ut, ot, Op::d2i, scope);
++				case IntJitType ot -> gen(em, localThis, gen, op, ut, ot,
++					e -> Op.l2i(Op.d2l(e)), scope);
+ 				case LongJitType ot -> gen(em, localThis, gen, op, ut, ot, Op::d2l, scope);
+ 				case MpIntJitType ot -> TODO("Float->MpInt");
+ 				default -> throw new AssertionError();
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/opnd/Opnd.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/opnd/Opnd.java
+index 544220a66a..d797459065 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/opnd/Opnd.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/opnd/Opnd.java
+@@ -600,10 +600,8 @@ public interface Opnd<T extends JitType> {
+ 		@Override
+ 		public <N1 extends Next, N0 extends Ent<N1, TLong>> Emitter<Ent<N1, TDouble>> convertStackToStack(
+ 				Emitter<N0> em, LongJitType from, DoubleJitType to, Ext ext) {
+-			if (to.size() != from.size()) {
+-				throw new AssertionError("Size mismatch");
+-			}
+ 			return em
++					.emit(LongToLong.INSTANCE::convertStackToStack, from, LongJitType.I8, ext)
+ 					.emit(Op::invokestatic, GenConsts.TR_DOUBLE, "longBitsToDouble",
+ 						GenConsts.MDESC_DOUBLE__LONG_BITS_TO_DOUBLE, false)
+ 					.step(Inv::takeArg)
+@@ -876,14 +874,12 @@ public interface Opnd<T extends JitType> {
+ 		@Override
+ 		public <N1 extends Next, N0 extends Ent<N1, TFloat>> Emitter<Ent<N1, TInt>> convertStackToStack(
+ 				Emitter<N0> em, FloatJitType from, IntJitType to, Ext ext) {
+-			if (to.size() != from.size()) {
+-				throw new AssertionError("Size mismatch");
+-			}
+ 			return em
+ 					.emit(Op::invokestatic, GenConsts.TR_FLOAT, "floatToRawIntBits",
+ 						GenConsts.MDESC_FLOAT__FLOAT_TO_RAW_INT_BITS, false)
+ 					.step(Inv::takeArg)
+-					.step(Inv::ret);
++					.step(Inv::ret)
++					.emit(IntToInt.INSTANCE::convertStackToStack, IntJitType.I4, to, ext);
+ 		}
+ 	}
+ 
+@@ -982,14 +978,12 @@ public interface Opnd<T extends JitType> {
+ 		@Override
+ 		public <N1 extends Next, N0 extends Ent<N1, TDouble>> Emitter<Ent<N1, TLong>> convertStackToStack(
+ 				Emitter<N0> em, DoubleJitType from, LongJitType to, Ext ext) {
+-			if (to.size() != from.size()) {
+-				throw new AssertionError("Size mismatch");
+-			}
+ 			return em
+ 					.emit(Op::invokestatic, GenConsts.TR_DOUBLE, "doubleToRawLongBits",
+ 						GenConsts.MDESC_DOUBLE__DOUBLE_TO_RAW_LONG_BITS, false)
+ 					.step(Inv::takeArg)
+-					.step(Inv::ret);
++					.step(Inv::ret)
++					.emit(LongToLong.INSTANCE::convertStackToStack, LongJitType.I8, to, ext);
+ 		}
+ 	}
+ 
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+index 0c506f3def..67ad203bae 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+@@ -778,6 +778,46 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 					ev("r0", "0xbeef")))));
+ 	}
+ 
++	@Test
++	public void testCBranchOpGenFloatPredicate() throws Exception {
++		/**
++		 * A branch tests its predicate's bits, not its value as a float, so -0.0 is true.
++		 */
++		long dn0 = Double.doubleToRawLongBits(-0.0);
++		long d1 = Double.doubleToRawLongBits(1.0);
++		int fn0 = Float.floatToRawIntBits(-0.0f);
++		int f1 = Float.floatToRawIntBits(1.0f);
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				temp1:8 = r1 f* r2;
++				temp2:4 = r6l f* r7l;
++				r8 = temp1 f+ temp1;
++				r9l = temp2 f+ temp2;
++				r0 = 0xbeef;
++				if (temp1) goto <skip1>;
++				r0 = 0xdead;
++				<skip1>
++				r3 = 0xbeef;
++				if (temp2) goto <skip2>;
++				r3 = 0xdead;
++				<skip2>
++				"""),
++			List.of(
++				new Case("negZero", """
++						r1 = 0x%x; r2 = 0x%x;
++						r6l = 0x%x; r7l = 0x%x;
++						""".formatted(dn0, d1, fn0, f1),
++					List.of(
++						ev("r0", "0xbeef"),
++						ev("r3", "0xbeef"))),
++				new Case("posZero", """
++						r1 = 0; r2 = 0x%x;
++						r6l = 0; r7l = 0x%x;
++						""".formatted(d1, f1),
++					List.of(
++						ev("r0", "0xdead"),
++						ev("r3", "0xdead")))));
++	}
++
+ 	@Test
+ 	public void testCoalescedEmptyBlockAfterBranch() throws Exception {
+ 		/**
+@@ -1296,6 +1336,10 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 		long dn1dot0 = Double.doubleToLongBits(-1.0);
+ 		int f1dot0 = Float.floatToIntBits(1.0f);
+ 		int fn1dot0 = Float.floatToIntBits(-1.0f);
++		long dUnderHalf = Double.doubleToLongBits(0.49999997f);
++		int fUnderHalf = Float.floatToIntBits(0.49999997f);
++		long d2p23p1 = Double.doubleToLongBits(8388609.0);
++		int f2p23p1 = Float.floatToIntBits(8388609.0f);
+ 		runEquivalenceTest(translateSleigh(getLanguageID(), """
+ 				r0 = round(r1);
+ 				r6l = round(r7l);
+@@ -1356,7 +1400,25 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						""".formatted(dn1dot0, fn1dot0),
+ 					List.of(
+ 						ev("r0", -1.0d),
+-						ev("r6", -1.0f)))));
++						ev("r6", -1.0f))),
++				/**
++				 * Adding one half to these in float precision rounds up, so the float rounding is
++				 * computed in double precision, as the interpreter's is.
++				 */
++				new Case("0.49999997", """
++						r1  =0x%x;
++						r7l =0x%x;
++						""".formatted(dUnderHalf, fUnderHalf),
++					List.of(
++						ev("r0", 0.0d),
++						ev("r6", 0.0f))),
++				new Case("8388609", """
++						r1  =0x%x;
++						r7l =0x%x;
++						""".formatted(d2p23p1, f2p23p1),
++					List.of(
++						ev("r0", 8388609.0d),
++						ev("r6", 8388609.0f)))));
+ 	}
+ 
+ 	@Test
+@@ -1396,6 +1458,37 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r6", 2.0f)))));
+ 	}
+ 
++	@Test
++	public void testFloatInt2FloatOpGenNarrow() throws Exception {
++		/**
++		 * The integer operand is signed, whatever its size
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				r0 = int2float(r1:2);
++				r6l = int2float(r7:1);
++				r9l = int2float(r10:3);
++				"""),
++			List.of(
++				new Case("neg", """
++						r1 = 0x8000;
++						r7 = 0x80;
++						r10 = 0x800000;
++						""",
++					List.of(
++						ev("r0", -32768.0d),
++						ev("r6", -128.0f),
++						ev("r9", -8388608.0f))),
++				new Case("pos", """
++						r1 = 0x7fff;
++						r7 = 0x7f;
++						r10 = 0x7fffff;
++						""",
++					List.of(
++						ev("r0", 32767.0d),
++						ev("r6", 127.0f),
++						ev("r9", 8388607.0f)))));
++	}
++
+ 	@Test
+ 	public void testFloatTruncOpGen() throws Exception {
+ 		long d1dot0 = Double.doubleToLongBits(1.0);
+@@ -1404,6 +1497,10 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 		int f1dot0 = Float.floatToIntBits(1.0f);
+ 		int f0dot5 = Float.floatToIntBits(0.5f);
+ 		int fn0dot5 = Float.floatToIntBits(-0.5f);
++		long d3e9 = Double.doubleToLongBits(3e9);
++		long dn3e9 = Double.doubleToLongBits(-3e9);
++		int f3e9 = Float.floatToIntBits(3e9f);
++		int fn3e9 = Float.floatToIntBits(-3e9f);
+ 		runEquivalenceTest(translateSleigh(getLanguageID(), """
+ 				r0 = trunc(r1);
+ 				r3 = trunc(r4l);
+@@ -1443,7 +1540,30 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r0", "0"),
+ 						ev("r3", "0"),
+ 						ev("r6", "0"),
+-						ev("r9", "0")))));
++						ev("r9", "0"))),
++				// A result too big for a 4-byte output wraps, as the interpreter's does
++				new Case("+3e9", """
++						r1  =0x%x;
++						r4l =0x%x;
++						r7  =0x%x;
++						r10l=0x%x;
++						""".formatted(d3e9, f3e9, d3e9, f3e9),
++					List.of(
++						ev("r0", "3000000000"),
++						ev("r3", "3000000000"),
++						ev("r6", "0xb2d05e00"),
++						ev("r9", "0xb2d05e00"))),
++				new Case("-3e9", """
++						r1  =0x%x;
++						r4l =0x%x;
++						r7  =0x%x;
++						r10l=0x%x;
++						""".formatted(dn3e9, fn3e9, dn3e9, fn3e9),
++					List.of(
++						ev("r0", "-3000000000"),
++						ev("r3", "-3000000000"),
++						ev("r6", "0x4d2fa200"),
++						ev("r9", "0x4d2fa200")))));
+ 	}
+ 
+ 	@Test
+-- 
+2.43.0
+

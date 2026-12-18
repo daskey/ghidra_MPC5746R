@@ -1,12 +1,11 @@
-// Checks that Ghidra's JIT-accelerated p-code emulator (JitPcodeEmulator) extends narrow values
-// as its p-code interpreter (PcodeEmulator) does. Each case is a line of p-code, injected before
-// an instruction and run in both emulators from the same registers; the script prints the cases
-// whose results differ and fails if any do.
+// Checks that Ghidra's JIT-accelerated p-code emulator (JitPcodeEmulator) computes what its p-code
+// interpreter (PcodeEmulator) does. Each case is a line of p-code, injected before an instruction
+// and run in both emulators from the same registers; the script prints the cases whose results
+// differ and fails if any do.
 //
-// The cases are the three faults that tools/jit_check/ghidra-jit-extension.patch corrects (see
-// README.md): a part of a register that the same passage also uses whole, a constant narrower than
-// 4 or 8 bytes read by a signed operation, and a signed comparison of 5 to 7 bytes. Run it on a
-// blank program of PowerPC:BE:32:VLE-e200 (see README.md).
+// The cases are the faults that the patches in tools/jit_check/patches correct, as far as e200
+// p-code can reach them (see README.md). Run it on a blank program of PowerPC:BE:32:VLE-e200 (see
+// README.md).
 //@category Test
 import java.lang.invoke.MethodHandles;
 import java.math.BigInteger;
@@ -30,20 +29,49 @@ public class RunJitChecks extends GhidraScript {
 
 	/** The cases, by the fault they show */
 	static final String[][] CASES = {
+		// A part of a register that the passage also uses whole
 		{ "part", "r4 = zext(r4:1);" },
 		{ "part", "r4 = sext(r4:2);" },
 		{ "part", "r5 = sext(r4:1); r4 = r4 + r6;" },
 		{ "part", "r5 = zext(r4:2); r4 = r4 + r6;" },
 		{ "part", "local h:2 = r4(2); r5 = sext(h); r4 = r4 + r6;" },
+		// A constant narrower than its JVM type, read by a signed operation
 		{ "constant", "r5 = zext(r4:2 s< 0x8f5a:2);" },
 		{ "constant", "r5 = zext(r4:1 s<= 0x80:1);" },
 		{ "constant", "r5 = zext(r4:2 s/ 0xfffe:2);" },
 		{ "constant", "r5 = zext(r4:2 s% 0xfff9:2);" },
 		{ "constant", "r5 = zext(r4:3 s< 0x8f5a00:3);" },
 		{ "constant", "local a:5 = sext(r4); r5 = zext(a s/ 0xfffffffffe:5);" },
+		// A signed comparison of 5 to 7 bytes
 		{ "long compare", "local a:5 = sext(r4); local b:5 = zext(r4); r5 = zext(a s< b);" },
 		{ "long compare", "local a:6 = sext(r4:2); r5 = zext(a s<= 0:6);" },
 		{ "long compare", "local a:7 = sext(r4); r5 = zext(a s< 1:7);" },
+		// The decoder's folding of constant p-code
+		{ "folding", "local t:1 = 1; local f:1 = !t; r5 = zext(f);" },
+		{ "folding", "local v:4 = 0x12345678; r5 = v >> 0x80000000:4;" },
+		{ "folding", "local w:8 = 0x1234; local s:8 = w << 0x100000000:8; r5 = s:4;" },
+		// A block coalesced into the next because it is empty
+		{ "empty block", "local t:1 = 7:1 s< 0x98:1; if (t) goto <a>; <a> if (t) goto <b>; " +
+			"r5 = *:4 r6; <b>" },
+		// Values wider than 8 bytes
+		{ "wide", "local a:16 = zext(r4); local b:16 = zext(r6); local d:16 = a - b; " +
+			"r5 = d(4);" },
+		{ "wide", "local a:16 = zext(r4) << 64; local q:16 = a / zext(r4); r5 = q(8);" },
+		{ "wide", "local a:16 = zext(r4); local b:16 = zext(r6); r5 = zext(a s< b);" },
+		{ "wide", "local a:16 = zext(r6); r5 = r4 >> a;" },
+		{ "wide", "local a:16 = zext(r6); r5 = r4 s>> a;" },
+		// Floating point. The values rounded are stored first, so that they are not constants.
+		{ "float", "r5 = int2float(r4:2);" },
+		{ "float", "r5 = trunc(r4);" },
+		{ "float", "*:4 0x10000100:4 = 0x3effffff:4; local x:4 = *:4 0x10000100:4; " +
+			"r5 = round(x);" },
+		{ "float", "*:4 0x10000100:4 = 0x4b000001:4; local x:4 = *:4 0x10000100:4; " +
+			"r5 = round(x);" },
+		{ "float", "local x:4 = r4 f* 0x80000000:4; r6 = x f+ x; r5 = 1; if (x) goto <a>; " +
+			"r5 = 2; <a>" },
+		{ "float", "local d:8 = *:8 r6; local e:8 = d f+ d; r5 = e:4;" },
+		// A temporary narrower than an int
+		{ "narrow temporary", "local t:1 = r4:1 + 0xa8:1; r5 = 1; if (t) goto <a>; r5 = 2; <a>" },
 	};
 
 	/** The values of r4 each case runs from */
@@ -65,18 +93,26 @@ public class RunJitChecks extends GhidraScript {
 			Register r = lang.getRegister(names[i]);
 			t.getState().setVar(r, t.getArithmetic().fromConst(values[i], 4));
 		}
+		String error = "";
 		try {
 			t.run();
 		}
 		catch (InterruptPcodeExecutionException e) {
 			// at the breakpoint after the instruction
 		}
+		catch (Throwable e) {
+			Throwable root = e;
+			while (root.getCause() != null && root.getCause() != root) {
+				root = root.getCause();
+			}
+			error = " throws " + root.getClass().getSimpleName();
+		}
 		StringBuilder out = new StringBuilder();
 		for (String name : new String[] { "r4", "r5" }) {
 			byte[] v = t.getState().getVar(lang.getRegister(name), Reason.INSPECT);
 			out.append(String.format(" %s=%08x", name, new BigInteger(1, v).longValue()));
 		}
-		return out.toString().trim();
+		return out.toString().trim() + error;
 	}
 
 	@Override

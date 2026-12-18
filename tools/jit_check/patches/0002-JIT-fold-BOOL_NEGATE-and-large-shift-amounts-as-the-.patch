@@ -1,0 +1,225 @@
+From 5d8a13130278eabeef528c031013541274a16aa7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 23:07:57 +0000
+Subject: [PATCH 2/6] JIT: fold BOOL_NEGATE and large shift amounts as the
+ interpreter does
+
+The passage decoder folds constant p-code with FoldedArithmetic. Two of
+its operations disagreed with the interpreter:
+
+- BOOL_NEGATE shared INT_NEGATE's bitwise complement, so !1 folded to
+  0xfe rather than 0. It now flips only the least-significant bit, as
+  the interpreter's (x ^ 1) does.
+- The shifts read their amount as a signed 32-bit int. An amount of 2^31
+  or more shifted the wrong way, and one of 2^32 or more kept only its
+  low 32 bits, so a shift by 0x100000000 folded to the unshifted value.
+  The amount is now unsigned and limited to the value's width, which
+  gives 0 (or the sign fill for INT_SRIGHT) for any amount of at least
+  the width, as the interpreter gives.
+
+Tests: testBoolNegate and testShiftsByWidthOrMore in
+AbstractFoldedArithmeticTest; testBoolNegateFolded and
+testShiftsFoldedByWidthOrMore in FoldingJitCodeGeneratorTest.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../emu/jit/folding/FoldedArithmetic.java     | 30 +++++++++--
+ .../folding/AbstractFoldedArithmeticTest.java | 47 +++++++++++++++++
+ .../jit/gen/FoldingJitCodeGeneratorTest.java  | 50 +++++++++++++++++++
+ 3 files changed, 123 insertions(+), 4 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldedArithmetic.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldedArithmetic.java
+index e552b4e2bd..b40f3ada69 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldedArithmetic.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldedArithmetic.java
+@@ -93,7 +93,12 @@ public enum FoldedArithmetic implements PcodeArithmetic<MaskedBytes> {
+ 		// LZCOUNT (in case a high 1 appears, can disregard lower TOP)?
+ 		return switch (opcode) {
+ 			case PcodeOp.COPY -> in1;
+-			case PcodeOp.BOOL_NEGATE, PcodeOp.INT_NEGATE -> in1.negate();
++			/**
++			 * BOOL_NEGATE flips only the least-significant bit, as the interpreter's (x ^ 1) does.
++			 * It is not the bitwise complement, which would turn true (1) into 0xfe.
++			 */
++			case PcodeOp.BOOL_NEGATE -> in1.xor(MaskedBytes.ofKnown(bytes.fromConst(1, sizein1)));
++			case PcodeOp.INT_NEGATE -> in1.negate();
+ 			case PcodeOp.FLOAT_ABS -> in1.floatAbs(endian);
+ 			case PcodeOp.FLOAT_NEG -> in1.floatNeg(endian);
+ 			case PcodeOp.INT_SEXT -> in1.sext(sizeout, endian);
+@@ -102,12 +107,29 @@ public enum FoldedArithmetic implements PcodeArithmetic<MaskedBytes> {
+ 		};
+ 	}
+ 
++	/**
++	 * Get a concrete shift amount, limited to the width of the value shifted
++	 * <p>
++	 * The amount is unsigned, and its varnode may be wider than an int. As in the interpreter, an
++	 * amount of at least the value's width shifts every bit out, so limiting it to the width
++	 * gives the same result, and it keeps the shifts below within range.
++	 * 
++	 * @param shiftC the concrete shift amount
++	 * @param value the value to be shifted
++	 * @return the shift amount, at most the value's width in bits
++	 */
++	int shiftAmount(byte[] shiftC, MaskedBytes value) {
++		int width = value.val.length * 8;
++		BigInteger s = bytes.toBigInteger(shiftC, Purpose.OTHER);
++		return s.compareTo(BigInteger.valueOf(width)) >= 0 ? width : s.intValue();
++	}
++
+ 	MaskedBytes left(MaskedBytes value, MaskedBytes shift) {
+ 		byte[] shiftC = concreteOrNull(shift);
+ 		if (shiftC == null) {
+ 			return MaskedBytes.ofUnknown(value.val.length);
+ 		}
+-		int s = (int) bytes.toLong(shiftC, Purpose.OTHER);
++		int s = shiftAmount(shiftC, value);
+ 		BigInteger m = value.bigMask(endian)
+ 				.shiftLeft(s)
+ 				.or(BigInteger.ONE.shiftLeft(s).subtract(BigInteger.ONE));
+@@ -120,7 +142,7 @@ public enum FoldedArithmetic implements PcodeArithmetic<MaskedBytes> {
+ 		if (shiftC == null) {
+ 			return MaskedBytes.ofUnknown(value.val.length);
+ 		}
+-		int s = (int) bytes.toLong(shiftC, Purpose.OTHER);
++		int s = shiftAmount(shiftC, value);
+ 		BigInteger m = value.bigMask(endian)
+ 				.shiftRight(s)
+ 				.or(BigInteger.ONE.shiftLeft(s)
+@@ -135,7 +157,7 @@ public enum FoldedArithmetic implements PcodeArithmetic<MaskedBytes> {
+ 		if (shiftC == null) {
+ 			return MaskedBytes.ofUnknown(value.val.length);
+ 		}
+-		int s = (int) bytes.toLong(shiftC, Purpose.OTHER);
++		int s = shiftAmount(shiftC, value);
+ 		BigInteger m = value.bigMaskSigned(endian) // Let the mask's sign bit be extended
+ 				.shiftRight(s);
+ 		BigInteger v = value.bigValueSigned(endian) // Let the sign bit be extended
+diff --git a/Ghidra/Framework/Emulation/src/test/java/ghidra/pcode/emu/jit/folding/AbstractFoldedArithmeticTest.java b/Ghidra/Framework/Emulation/src/test/java/ghidra/pcode/emu/jit/folding/AbstractFoldedArithmeticTest.java
+index 688285784f..7cdce8dbd1 100644
+--- a/Ghidra/Framework/Emulation/src/test/java/ghidra/pcode/emu/jit/folding/AbstractFoldedArithmeticTest.java
++++ b/Ghidra/Framework/Emulation/src/test/java/ghidra/pcode/emu/jit/folding/AbstractFoldedArithmeticTest.java
+@@ -52,6 +52,15 @@ public abstract class AbstractFoldedArithmeticTest {
+ 				MaskedBytes.of(0x1234, 0x7fff, 2, endian)));
+ 	}
+ 
++	@Test
++	public void testBoolNegate() {
++		// Only the least-significant bit is flipped
++		assertEquals(MaskedBytes.of(0, -1, 1, endian),
++			arithmetic.unaryOp(PcodeOp.BOOL_NEGATE, 1, 1, MaskedBytes.of(1, -1, 1, endian)));
++		assertEquals(MaskedBytes.of(1, -1, 1, endian),
++			arithmetic.unaryOp(PcodeOp.BOOL_NEGATE, 1, 1, MaskedBytes.of(0, -1, 1, endian)));
++	}
++
+ 	@Test
+ 	public void testFloatAbs() {
+ 		assertEquals(ofFloat(0.5f), arithmetic.unaryOp(PcodeOp.FLOAT_ABS, 4, 4, ofFloat(0.5f)));
+@@ -205,6 +214,44 @@ public abstract class AbstractFoldedArithmeticTest {
+ 		// What if value is all known 0s? Shift amount wouldn't matter.
+ 	}
+ 
++	@Test
++	public void testShiftsByWidthOrMore() {
++		// The amount is unsigned, and every bit is shifted out by an amount of at least the width
++		MaskedBytes val = MaskedBytes.of(0x87654321, -1, 4, endian);
++		assertEquals(MaskedBytes.of(0, -1, 4, endian),
++			arithmetic.binaryOp(PcodeOp.INT_LEFT, 4,
++				4, val,
++				4, MaskedBytes.of(32, -1, 4, endian)));
++		assertEquals(MaskedBytes.of(0, -1, 4, endian),
++			arithmetic.binaryOp(PcodeOp.INT_LEFT, 4,
++				4, val,
++				4, MaskedBytes.of(0xffffffff, -1, 4, endian)));
++		assertEquals(MaskedBytes.of(0, -1, 4, endian),
++			arithmetic.binaryOp(PcodeOp.INT_LEFT, 4,
++				4, val,
++				4, MaskedBytes.of(0x80000000, -1, 4, endian)));
++		assertEquals(MaskedBytes.of(0, -1, 4, endian),
++			arithmetic.binaryOp(PcodeOp.INT_LEFT, 4,
++				4, val,
++				8, MaskedBytes.of(0x100000000L, -1, 8, endian)));
++		assertEquals(MaskedBytes.of(0, -1, 4, endian),
++			arithmetic.binaryOp(PcodeOp.INT_RIGHT, 4,
++				4, val,
++				4, MaskedBytes.of(0xffffffff, -1, 4, endian)));
++		assertEquals(MaskedBytes.of(0, -1, 4, endian),
++			arithmetic.binaryOp(PcodeOp.INT_RIGHT, 4,
++				4, val,
++				8, MaskedBytes.of(0x100000000L, -1, 8, endian)));
++		assertEquals(MaskedBytes.of(-1, -1, 4, endian),
++			arithmetic.binaryOp(PcodeOp.INT_SRIGHT, 4,
++				4, val,
++				4, MaskedBytes.of(0xffffffff, -1, 4, endian)));
++		assertEquals(MaskedBytes.of(-1, -1, 4, endian),
++			arithmetic.binaryOp(PcodeOp.INT_SRIGHT, 4,
++				4, val,
++				8, MaskedBytes.of(0x100000000L, -1, 8, endian)));
++	}
++
+ 	@Test
+ 	public void testSubPiece() {
+ 		// Left is filled with known 0s, if needed
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+index 4e57d70e2b..1f7b44dcf3 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+@@ -308,4 +308,54 @@ public class FoldingJitCodeGeneratorTest extends AbstractJitCodeGeneratorTest {
+ 				new CountInvocation("Thread 0", 0, 1)), // goto 0xdeadbeef
+ 			countInvocations);
+ 	}
++
++	@Test
++	public void testBoolNegateFolded() throws Exception {
++		/**
++		 * The negation of a known true is false, so the branch is not taken
++		 */
++		Translation tr = translateLang(getLanguageID(), 0x00400000, """
++				imm r0,#123
++				""", Map.ofEntries(
++			Map.entry(0x00400000L, """
++					local t:1 = 1;
++					local f:1 = !t;
++					r1 = zext(f);
++					r2 = 0xbeef;
++					if (f) goto <skip>;
++					r2 = 0xdead;
++					<skip>
++					emu_exec_decoded();
++					""")));
++		tr.runDecodeErr(0x00400002);
++		assertEquals(0, tr.getLongRegVal("r1"));
++		assertEquals(0xdead, tr.getLongRegVal("r2"));
++		assertEquals(123, tr.getLongRegVal("r0"));
++	}
++
++	@Test
++	public void testShiftsFoldedByWidthOrMore() throws Exception {
++		/**
++		 * Shift amounts are unsigned, and an amount of at least the width shifts every bit out
++		 */
++		Translation tr = translateLang(getLanguageID(), 0x00400000, """
++				imm r0,#123
++				""", Map.ofEntries(
++			Map.entry(0x00400000L, """
++					local v:4 = 0x12345678;
++					local n:4 = 0x87654321;
++					local w:8 = 0x1234;
++					r1 = zext(v >> 0xffffffff:4);
++					r2 = zext(v << 0x80000000:4);
++					r3 = zext(n s>> 0xffffffff:4);
++					r4 = w << 0x100000000:8;
++					emu_exec_decoded();
++					""")));
++		tr.runDecodeErr(0x00400002);
++		assertEquals(0, tr.getLongRegVal("r1"));
++		assertEquals(0, tr.getLongRegVal("r2"));
++		assertEquals(0xffffffffL, tr.getLongRegVal("r3"));
++		assertEquals(0, tr.getLongRegVal("r4"));
++		assertEquals(123, tr.getLongRegVal("r0"));
++	}
+ }
+-- 
+2.43.0
+

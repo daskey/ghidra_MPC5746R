@@ -633,12 +633,13 @@ Ghidra's `JitPcodeEmulator` translates p-code into JVM bytecode. The VLE, LSP an
 run in it too. On Ghidra built from source at 795a611 it gets some e200 instructions wrong
 where `PcodeEmulator` gets them right: 711 of the 142,954 VLE results (`e_cmph16i`, the sign
 and zero extension instructions, and `sthbrx` when rS is rB) and 1,996 of the 156,000 LSP tests (the
-halfword multiply-accumulates and many saturation tests). The cause is three faults in
+halfword multiply-accumulates and many saturation tests). The cause is two faults in
 Ghidra's JIT, in how it extends values narrower than a JVM `int` or `long`. The same p-code is
 right in the interpreter, and the module's SLEIGH does not work around them.
-`tools/jit_check/` has a script that shows each fault in a line of p-code, and a patch to
-Ghidra's source that corrects them. With the patch, the JIT's results are the interpreter's
-in all three tests.
+`tools/jit_check/` has six patches to Ghidra's source that correct them, together with the
+other faults that running random p-code in both emulators found in the JIT, each with tests in
+Ghidra's JIT test suite. Its script shows each fault in a line of e200 p-code. With the
+patches, the JIT's results are the interpreter's in all three tests.
 
 ## Maintenance
 
@@ -650,7 +651,7 @@ in all three tests.
 | `tools/lsp_test/` | Emulator tests of the LSP semantics |
 | `tools/vle_test/` | Emulator tests of the VLE integer, branch, load/store and EFPU2 semantics |
 | `tools/userop_test/` | Emulator tests of the userop library (system and EFPU2 instructions) and the reservation |
-| `tools/jit_check/` | Checks of Ghidra's JIT emulator against its interpreter, and a patch to Ghidra for the faults they show |
+| `tools/jit_check/` | Checks of Ghidra's JIT emulator against its interpreter, and patches to Ghidra that correct the faults they show |
 | `tools/prototype_check/` | Count a saved program's instructions whose stored decoding a SLEIGH change leaves stale |
 
 The tools are not part of the extension zip. `E200ConstantPropagation.java` is derived from

@@ -1,0 +1,685 @@
+From 5a2419529f8d220aadeb6f343009756dfb374b64 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 23:07:58 +0000
+Subject: [PATCH 4/6] JIT: multi-precision subtract, divide, signed compare and
+ mixed shifts
+
+- INT_SUB sign-extended each 32-bit leg before subtracting in a long, so
+  a leg with its top bit set put a false borrow into the next leg. The
+  legs are now zero-extended.
+- INT_DIV and INT_REM (Knuth's algorithm D) could give wrong quotients
+  and remainders:
+  - the single-leg divisor path divided signed;
+  - D3 estimated q^ by signed division, and tested q^ = b where q^ can
+    exceed b;
+  - D4 never subtracted q^ times the divisor's top leg, and a product of
+    two legs over 2^63 lost its upper half;
+  - D6 added the divisor back sign-extended and dropped the carry out of
+    the top leg.
+  The arithmetic is now unsigned throughout, as the algorithm requires.
+- INT_SLESS and INT_SLESSEQUAL compared whichever leg differed signed.
+  Only the most-significant legs are signed; when they are equal, the
+  lower legs must be compared unsigned.
+- Right shifts mixing a multi-precision operand with an int or a long
+  one called runtime methods that did not exist: intRight(int, int[])
+  returned a long, and INT_SRIGHT had no (int[], int, int[], long),
+  (int[], int, int[], int), (long, int[]) or (int, int[]) form.
+
+Tests: new cases posLegLow and posLegMid in testIntSubMpIntOpGen;
+testIntDivRemMpIntOpGenMultiLegDivisor, testIntSLessMpIntOpGenLowerLegs
+and testIntShiftRightMixedMpIntOpGen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../emu/jit/gen/op/IntCompareBinOpGen.java    |  57 +++++-
+ .../emu/jit/gen/op/IntSLessEqualOpGen.java    |  12 ++
+ .../pcode/emu/jit/gen/op/IntSLessOpGen.java   |  12 ++
+ .../pcode/emu/jit/gen/op/IntSubOpGen.java     |  12 +-
+ .../emu/jit/gen/tgt/JitCompiledPassage.java   | 167 +++++++++++++---
+ .../gen/AbstractToyJitCodeGeneratorTest.java  | 179 +++++++++++++++++-
+ 6 files changed, 393 insertions(+), 46 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntCompareBinOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntCompareBinOpGen.java
+index 799187fc3c..72566790ff 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntCompareBinOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntCompareBinOpGen.java
+@@ -174,15 +174,35 @@ public interface IntCompareBinOpGen<T extends JitIntTestOp> extends IntPredBinOp
+ 				.emit(this::genIntViaIf, opIf);
+ 	}
+ 
++	/**
++	 * Emit bytecode to compare a pair of legs below the most-significant pair
++	 * <p>
++	 * Only the most-significant legs of multi-precision operands carry their signs. The legs below
++	 * them are unsigned digits, so a signed comparison must compare them as unsigned. By default,
++	 * this is {@link #opForInt(Emitter, IntJitType)}, which suits the unsigned comparisons. The
++	 * signed comparisons override it.
++	 * 
++	 * @param <N2> the tail of the incoming stack
++	 * @param <N1> the tail of the incoming stack including the left operand
++	 * @param <N0> the incoming stack with the left and right operands on top
++	 * @param em the emitter typed with the incoming stack
++	 * @return the emitter typed with the resulting stack, i.e., the tail with the result pushed
++	 */
++	default <N2 extends Next, N1 extends Ent<N2, TInt>, N0 extends Ent<N1, TInt>>
++			Emitter<Ent<N2, TInt>> opForLowerLegs(Emitter<N0> em) {
++		return opForInt(em, IntJitType.I4);
++	}
++
+ 	/**
+ 	 * {@inheritDoc}
+ 	 * <p>
+ 	 * The strategy for multi-precision comparison can be applied to all comparisons: Start with the
+ 	 * most-significant legs and compare <em>for equality</em> until we find the first not-equal
+-	 * pair. Then, apply {@link #opForInt(Emitter, IntJitType)} to determine the overall result.
+-	 * There is no need to load or compare any legs beyond the most-significant not-equal pair. If
+-	 * we reach the final (least-significant) pair, we need not check them for equality. Just
+-	 * delegate to {@link #opForInt(Emitter, IntJitType)}.
++	 * pair. If that is the most-significant pair, apply {@link #opForInt(Emitter, IntJitType)} to
++	 * determine the overall result. Otherwise, apply {@link #opForLowerLegs(Emitter)}, since only
++	 * the most-significant legs are signed. There is no need to load or compare any legs beyond the
++	 * most-significant not-equal pair. If we reach the final (least-significant) pair, we need not
++	 * check them for equality. Just delegate to {@link #opForLowerLegs(Emitter)}.
+ 	 */
+ 	@Override
+ 	default <THIS extends JitCompiledPassage> Emitter<Ent<Bot, TInt>> genRunMpInt(Emitter<Bot> em,
+@@ -195,7 +215,8 @@ public interface IntCompareBinOpGen<T extends JitIntTestOp> extends IntPredBinOp
+ 		int legCount = type.legsAlloc();
+ 		Local<TInt> localLLeg = scope.decl(Types.T_INT, "lLeg");
+ 		Local<TInt> localRLeg = scope.decl(Types.T_INT, "rLeg");
+-		Lbl<Bot> lblDone = Lbl.create(em);
++		Lbl<Bot> lblTopDiffer = Lbl.create(em);
++		Lbl<Bot> lblLowerDiffer = Lbl.create(em);
+ 		for (int i = legCount - 1; i > 0; i--) { // Yes, stop one before 0, so use >, not >=
+ 			em = em
+ 					.emit(gen::genReadLegToStack, localThis, op.l(), type, i, ext())
+@@ -205,18 +226,34 @@ public interface IntCompareBinOpGen<T extends JitIntTestOp> extends IntPredBinOp
+ 					.emit(Op::dup)
+ 					.emit(Op::istore, localRLeg)
+ 					.emit(IntNotEqualOpGen.GEN::opForInt, IntJitType.I4)
+-					.emit(Op::ifne, lblDone);
++					.emit(Op::ifne, i == legCount - 1 ? lblTopDiffer : lblLowerDiffer);
+ 		}
+ 		// We've reached the last leg. Just load them onto the stack
+ 		var lblEmStaged = em
+ 				.emit(gen::genReadLegToStack, localThis, op.l(), type, 0, ext())
+ 				.emit(gen::genReadLegToStack, localThis, op.r(), type, 0, ext())
+ 				.emit(Op::goto_);
+-		return lblEmStaged.em()
+-				.emit(Lbl::placeDead, lblDone)
++		var lblEmResult = lblEmStaged.em()
++				.emit(Lbl::placeDead, lblTopDiffer)
+ 				.emit(Op::iload, localLLeg)
+ 				.emit(Op::iload, localRLeg)
+-				.emit(Lbl::place, lblEmStaged.lbl())
+-				.emit(this::opForInt, IntJitType.I4);
++				.emit(this::opForInt, IntJitType.I4)
++				.emit(Op::goto_);
++		Emitter<Ent<Ent<Bot, TInt>, TInt>> emLower;
++		if (legCount > 2) {
++			emLower = lblEmResult.em()
++					.emit(Lbl::placeDead, lblLowerDiffer)
++					.emit(Op::iload, localLLeg)
++					.emit(Op::iload, localRLeg)
++					.emit(Lbl::place, lblEmStaged.lbl());
++		}
++		else {
++			// No middle legs, so nothing jumps to lblLowerDiffer
++			emLower = lblEmResult.em()
++					.emit(Lbl::placeDead, lblEmStaged.lbl());
++		}
++		return emLower
++				.emit(this::opForLowerLegs)
++				.emit(Lbl::place, lblEmResult.lbl());
+ 	}
+ }
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSLessEqualOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSLessEqualOpGen.java
+index 441a950322..99dc154ad5 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSLessEqualOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSLessEqualOpGen.java
+@@ -47,6 +47,18 @@ public enum IntSLessEqualOpGen implements IntCompareBinOpGen<JitIntSLessEqualOp>
+ 		return genIntViaIfIcmp(em, Op::if_icmple);
+ 	}
+ 
++	/**
++	 * {@inheritDoc}
++	 * <p>
++	 * The legs below the most-significant ones are unsigned, so this is the unsigned comparison of
++	 * {@link IntLessEqualOpGen}.
++	 */
++	@Override
++	public <N2 extends Next, N1 extends Ent<N2, TInt>, N0 extends Ent<N1, TInt>>
++			Emitter<Ent<N2, TInt>> opForLowerLegs(Emitter<N0> em) {
++		return IntLessEqualOpGen.GEN.opForInt(em, IntJitType.I4);
++	}
++
+ 	@Override
+ 	public <N2 extends Next, N1 extends Ent<N2, TLong>, N0 extends Ent<N1, TLong>>
+ 			Emitter<Ent<N2, TInt>> opForLong(Emitter<N0> em, LongJitType type) {
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSLessOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSLessOpGen.java
+index b765cdaa5d..d2a7278184 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSLessOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSLessOpGen.java
+@@ -47,6 +47,18 @@ public enum IntSLessOpGen implements IntCompareBinOpGen<JitIntSLessOp> {
+ 		return genIntViaIfIcmp(em, Op::if_icmplt);
+ 	}
+ 
++	/**
++	 * {@inheritDoc}
++	 * <p>
++	 * The legs below the most-significant ones are unsigned, so this is the unsigned comparison of
++	 * {@link IntLessOpGen}.
++	 */
++	@Override
++	public <N2 extends Next, N1 extends Ent<N2, TInt>, N0 extends Ent<N1, TInt>>
++			Emitter<Ent<N2, TInt>> opForLowerLegs(Emitter<N0> em) {
++		return IntLessOpGen.GEN.opForInt(em, IntJitType.I4);
++	}
++
+ 	@Override
+ 	public <N2 extends Next, N1 extends Ent<N2, TLong>, N0 extends Ent<N1, TLong>>
+ 			Emitter<Ent<N2, TInt>> opForLong(Emitter<N0> em, LongJitType type) {
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSubOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSubOpGen.java
+index 98b2843441..30ea895bb9 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSubOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntSubOpGen.java
+@@ -21,6 +21,8 @@ import java.util.List;
+ import ghidra.pcode.emu.jit.analysis.JitType.*;
+ import ghidra.pcode.emu.jit.gen.JitCodeGenerator;
+ import ghidra.pcode.emu.jit.gen.opnd.MpIntLocalOpnd;
++import ghidra.pcode.emu.jit.gen.opnd.Opnd;
++import ghidra.pcode.emu.jit.gen.opnd.Opnd.Ext;
+ import ghidra.pcode.emu.jit.gen.opnd.SimpleOpnd;
+ import ghidra.pcode.emu.jit.gen.opnd.SimpleOpnd.SimpleOpndEm;
+ import ghidra.pcode.emu.jit.gen.tgt.JitCompiledPassage;
+@@ -66,7 +68,9 @@ public enum IntSubOpGen implements IntOpBinOpGen<JitIntSubOp> {
+ 	 * because it can hold the full result of subtraction, where the borrow out winds up in the
+ 	 * upper 32 bits of the long. This routine emits bytecode to shift the previous difference out,
+ 	 * so that the borrow bit now fills the full 64 bits, i.e., the long how has the value 0 or -1.
+-	 * It then loads and <em>adds</em> the left leg into that long.
++	 * It then loads, zero extends, and <em>adds</em> the left leg into that long. The legs must be
++	 * zero extended: a sign-extended leg with its top bit set would put a false borrow in the upper
++	 * 32 bits of the difference.
+ 	 * 
+ 	 * @param em the emitter typed with a stack of one long, the borrow in
+ 	 * @param left the operand containing the leg from the left multi-precision operand
+@@ -78,7 +82,7 @@ public enum IntSubOpGen implements IntOpBinOpGen<JitIntSubOp> {
+ 				.emit(Op::ldc__i, Integer.SIZE)
+ 				.emit(Op::lshr) // Signed so that ladd below effects subtraction
+ 				.emit(left::read)
+-				.emit(Op::i2l)
++				.emit(Opnd::convert, left.type(), LongJitType.I8, Ext.ZERO)
+ 				.emit(Op::ladd);
+ 	}
+ 
+@@ -97,7 +101,7 @@ public enum IntSubOpGen implements IntOpBinOpGen<JitIntSubOp> {
+ 			SimpleOpnd<TInt, IntJitType> right) {
+ 		return em
+ 				.emit(right::read)
+-				.emit(Op::i2l)
++				.emit(Opnd::convert, right.type(), LongJitType.I8, Ext.ZERO)
+ 				.emit(Op::lsub);
+ 	}
+ 
+@@ -159,7 +163,7 @@ public enum IntSubOpGen implements IntOpBinOpGen<JitIntSubOp> {
+ 			boolean storesResult, Scope scope) {
+ 		return em
+ 				.emit(left::read)
+-				.emit(Op::i2l)
++				.emit(Opnd::convert, left.type(), LongJitType.I8, Ext.ZERO)
+ 				.emit(IntSubOpGen::subRight, right)
+ 				.emit(IntAddOpGen::maybeStore, left, storesResult, scope);
+ 	}
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/tgt/JitCompiledPassage.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/tgt/JitCompiledPassage.java
+index 3fe917f40f..6f2bcb287b 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/tgt/JitCompiledPassage.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/tgt/JitCompiledPassage.java
+@@ -1484,7 +1484,7 @@ public interface JitCompiledPassage {
+ 	 * @param amt the amt as in {@code val >> amt}, in little-endian order
+ 	 * @return the value
+ 	 */
+-	static long intRight(int val, int[] amt) {
++	static int intRight(int val, int[] amt) {
+ 		if (Integer.compareUnsigned(amt[0], Integer.SIZE) >= 0) {
+ 			return 0;
+ 		}
+@@ -1557,6 +1557,98 @@ public interface JitCompiledPassage {
+ 		MpShiftPrivate.sshr(out, val, amt[0], sign);
+ 	}
+ 
++	/**
++	 * The implementation of {@link PcodeOp#INT_SRIGHT int_sright} on an mp-int with a JVM long
++	 * shift amount.
++	 * <p>
++	 * The semantics here are subtly different than the JVM's {@link CodeBuilder#ishr ishr}: 1) The
++	 * amount must be treated as unsigned. 2) Shifts in excess of val's size fill the register with
++	 * the sign bit.
++	 * 
++	 * @param out the array to receive the output, in little-endian order
++	 * @param outBytes the actual size in bytes of the output operand
++	 * @param val the value as in {@code val s>> amt}, in little-endian order
++	 * @param amt the amt as in {@code val s>> amt}
++	 */
++	static void intSRight(int[] out, int outBytes, int[] val, long amt) {
++		int sign = val[val.length - 1] < 0 ? -1 : 0;
++		if (Long.compareUnsigned(amt, (outBytes & MASK_I2UL) * Byte.SIZE) >= 0) {
++			Arrays.fill(out, sign);
++			return;
++		}
++		MpShiftPrivate.sshr(out, val, (int) amt, sign);
++	}
++
++	/**
++	 * The implementation of {@link PcodeOp#INT_SRIGHT int_sright} on an mp-int with a JVM int
++	 * shift amount.
++	 * <p>
++	 * The semantics here are subtly different than the JVM's {@link CodeBuilder#ishr ishr}: 1) The
++	 * amount must be treated as unsigned. 2) Shifts in excess of val's size fill the register with
++	 * the sign bit.
++	 * 
++	 * @param out the array to receive the output, in little-endian order
++	 * @param outBytes the actual size in bytes of the output operand
++	 * @param val the value as in {@code val s>> amt}, in little-endian order
++	 * @param amt the amt as in {@code val s>> amt}
++	 */
++	static void intSRight(int[] out, int outBytes, int[] val, int amt) {
++		int sign = val[val.length - 1] < 0 ? -1 : 0;
++		if (Integer.compareUnsigned(amt, outBytes * Byte.SIZE) >= 0) {
++			Arrays.fill(out, sign);
++			return;
++		}
++		MpShiftPrivate.sshr(out, val, amt, sign);
++	}
++
++	/**
++	 * The implementation of {@link PcodeOp#INT_SRIGHT int_sright} on a JVM long with an mp-int
++	 * shift amount.
++	 * <p>
++	 * The semantics here are subtly different than the JVM's {@link CodeBuilder#ishr ishr}: 1) The
++	 * amount must be treated as unsigned. 2) Shifts in excess of val's size fill the register with
++	 * the sign bit.
++	 * 
++	 * @param val the value as in {@code val s>> amt}
++	 * @param amt the amt as in {@code val s>> amt}, in little-endian order
++	 * @return the value
++	 */
++	static long intSRight(long val, int[] amt) {
++		if (Integer.compareUnsigned(amt[0], Long.SIZE) >= 0) {
++			return val >> (Long.SIZE - 1);
++		}
++		for (int i = 1; i < amt.length; i++) {
++			if (amt[i] != 0) {
++				return val >> (Long.SIZE - 1);
++			}
++		}
++		return val >> amt[0];
++	}
++
++	/**
++	 * The implementation of {@link PcodeOp#INT_SRIGHT int_sright} on a JVM int with an mp-int
++	 * shift amount.
++	 * <p>
++	 * The semantics here are subtly different than the JVM's {@link CodeBuilder#ishr ishr}: 1) The
++	 * amount must be treated as unsigned. 2) Shifts in excess of val's size fill the register with
++	 * the sign bit.
++	 * 
++	 * @param val the value as in {@code val s>> amt}
++	 * @param amt the amt as in {@code val s>> amt}, in little-endian order
++	 * @return the value
++	 */
++	static int intSRight(int val, int[] amt) {
++		if (Integer.compareUnsigned(amt[0], Integer.SIZE) >= 0) {
++			return val >> (Integer.SIZE - 1);
++		}
++		for (int i = 1; i < amt.length; i++) {
++			if (amt[i] != 0) {
++				return val >> (Integer.SIZE - 1);
++			}
++		}
++		return val >> amt[0];
++	}
++
+ 	/**
+ 	 * The implementation of {@link PcodeOp#INT_SRIGHT int_sright} on JVM longs.
+ 	 * <p>
+@@ -1674,6 +1766,9 @@ public interface JitCompiledPassage {
+ 	enum MpDivPrivate {
+ 		;
+ 
++		/** The radix of the legs ("digits" in the text's terminology) */
++		static final long RADIX = 1L << Integer.SIZE;
++
+ 		/**
+ 		 * Count the number of leading 0 bits in the first non-zero leg, and identify that leg's
+ 		 * index
+@@ -1746,14 +1841,19 @@ public interface JitCompiledPassage {
+ 		 * @param inR the divisor
+ 		 */
+ 		static void divideMpSp(int[] out, int[] inL, int sizeL, int inR) {
++			/**
++			 * The divisor and every partial dividend are unsigned. A partial dividend can exceed
++			 * Long.MAX_VALUE, so the division must be unsigned, too.
++			 */
++			long v = inR & MASK_I2UL;
+ 			long r = 0;
+ 			for (int j = sizeL - 1; j >= 0; j--) {
+ 				r <<= Integer.SIZE;
+ 				r += inL[j] & MASK_I2UL;
+ 				if (out != null) {
+-					out[j] = (int) (r / inR);
++					out[j] = (int) Long.divideUnsigned(r, v);
+ 				}
+-				r %= inR;
++				r = Long.remainderUnsigned(r, v);
+ 				inL[j] = 0; // So that the mp-int inL is truly the remainder
+ 			}
+ 			inL[0] = (int) r;
+@@ -1819,60 +1919,65 @@ public interface JitCompiledPassage {
+ 			for (int j = sizeL - sizeR; j >= 0; j--) { // step and test are D7
+ 				/**
+ 				 * D3 [Calculate q\^]
++				 * 
++				 * The two-leg numerator can exceed Long.MAX_VALUE, so divide unsigned. q\^ can
++				 * exceed the radix by one, so test with >=, which also keeps the product below from
++				 * overflowing.
+ 				 */
+ 				// NOTE That inL is over-provisioned by 1, so we're good to index m+n
+-				long qHat = (inL[sizeR + j] & MASK_I2UL) << Integer.SIZE;
+-				qHat |= inL[sizeR + j - 1] & MASK_I2UL;
+-				long rHat = qHat;
++				long num = (inL[sizeR + j] & MASK_I2UL) << Integer.SIZE;
++				num |= inL[sizeR + j - 1] & MASK_I2UL;
+ 				long vNm1 = inR[sizeR - 1] & MASK_I2UL; // v_{n-1}
+-				qHat /= vNm1;
+-				rHat %= vNm1;
+-
+-				do {
+-					if (qHat == 1L << Integer.SIZE || Long.compareUnsigned(
+-						qHat * (inR[sizeR - 2] & MASK_I2UL),
+-						(rHat << Integer.SIZE) + (inL[sizeR + j - 2] & MASK_I2UL)) > 0) {
+-						qHat--;
+-						rHat += vNm1;
+-					}
+-					else {
++				long vNm2 = inR[sizeR - 2] & MASK_I2UL; // v_{n-2}
++				long qHat = Long.divideUnsigned(num, vNm1);
++				long rHat = Long.remainderUnsigned(num, vNm1);
++
++				while (qHat >= RADIX || Long.compareUnsigned(qHat * vNm2,
++					(rHat << Integer.SIZE) | (inL[sizeR + j - 2] & MASK_I2UL)) > 0) {
++					qHat--;
++					rHat += vNm1;
++					if (rHat >= RADIX) {
+ 						break;
+ 					}
+ 				}
+-				while (Long.compareUnsigned(rHat, 1L << Integer.SIZE) < 0);
+ 
+ 				/**
+ 				 * D4 [Multiply and subtract]
+ 				 * 
+-				 * NOTE: borrow will become -1 if a borrow is needed, so add it to each subsequent
+-				 * leg and use signed shift.
++				 * Subtract q\^ times all n legs of the divisor from legs j through j+n of the
++				 * dividend. The product of two legs can exceed Long.MAX_VALUE, so take its lower
++				 * and upper halves separately. {@code k} is what to subtract from the next leg:
++				 * the product's upper half plus the borrow.
+ 				 */
+-				long borrow = 0;
+-				for (int i = 0; i < sizeR - 1; i++) {
+-					borrow = (inL[j + i] & MASK_I2UL) - qHat * (inR[i] & MASK_I2UL) + borrow;
+-					inL[j + i] = (int) borrow;
+-					borrow >>= Integer.SIZE;
++				long k = 0;
++				long t;
++				for (int i = 0; i < sizeR; i++) {
++					long p = qHat * (inR[i] & MASK_I2UL);
++					t = (inL[j + i] & MASK_I2UL) - k - (p & MASK_I2UL);
++					inL[j + i] = (int) t;
++					k = (p >>> Integer.SIZE) - (t >> Integer.SIZE);
+ 				}
+-				borrow = (inL[j + sizeR] & MASK_I2UL) + borrow;
+-				inL[j + sizeR] = (int) borrow;
+-				borrow >>= Integer.SIZE;
++				t = (inL[j + sizeR] & MASK_I2UL) - k;
++				inL[j + sizeR] = (int) t;
+ 
+ 				/**
+ 				 * D5 [Test remainder]
+ 				 */
+-				if (borrow != 0) {
+-					assert borrow == -1;
++				if (t < 0) {
+ 					/**
+ 					 * D6 [Add back]
++					 * 
++					 * Add the divisor back into legs j through j+n, ignoring the final carry.
+ 					 */
+ 					qHat--;
+ 
+ 					long carry = 0;
+ 					for (int i = 0; i < sizeR; i++) {
+-						carry += (inL[j + i] & MASK_I2UL) + inR[i];
++						carry += (inL[j + i] & MASK_I2UL) + (inR[i] & MASK_I2UL);
+ 						inL[j + i] = (int) carry;
+ 						carry >>>= Integer.SIZE;
+ 					}
++					inL[j + sizeR] += (int) carry;
+ 				}
+ 				if (out != null) {
+ 					out[j] = (int) qHat; // Completion of D5
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+index b3c05948b3..0c506f3def 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+@@ -2239,7 +2239,20 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 					List.of(
+ 						ev("r0", "0x11111110eeeeeeef"),
+ 						ev("r1", "0x5555555588888888"),
+-						ev("r2", "0x4444444499999999")))));
++						ev("r2", "0x4444444499999999"))),
++				// A leg with its top bit set does not borrow from the leg above
++				new Case("posLegLow", """
++						r1 = 0x0000000180000000; r2 = 1;
++						""",
++					List.of(
++						ev("r0", "0x000000017fffffff"),
++						ev("r3", "0x00000000017fffff"))),
++				new Case("posLegMid", """
++						r1 = 0x0000000100000001; r2 = 0x0000000080000000;
++						""",
++					List.of(
++						ev("r0", "0x0000000080000001"),
++						ev("r3", "0x0000000000800000")))));
+ 	}
+ 
+ 	@Test
+@@ -2546,6 +2559,79 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r0", "0x10325477")))));
+ 	}
+ 
++	@Test
++	public void testIntDivRemMpIntOpGenMultiLegDivisor() throws Exception {
++		/**
++		 * Divisors of more than one leg, and legs with their top bits set, including the case that
++		 * needs the "add back" step of Knuth's Algorithm D.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				temp1:16 = (zext(r2) << 64) | zext(r1);
++				temp2:16 = (zext(r4) << 64) | zext(r3);
++				temp3:16 = temp1 / temp2;
++				temp4:16 = temp1 % temp2;
++				r0 = temp3(0);
++				r5 = temp3(8);
++				r6 = temp4(0);
++				r7 = temp4(8);
++				"""),
++			List.of(
++				new Case("addBack", """
++						r1 = 0x0; r2 = 0x7fffffff80000000;
++						r3 = 0x1; r4 = 0x80000000;
++						""",
++					List.of(
++						ev("r0", "0xfffffffe"),
++						ev("r5", "0x0"),
++						ev("r6", "0xffffffff00000002"),
++						ev("r7", "0x7fffffff"))),
++				new Case("topLegs", """
++						r1 = 0xfffffffffffffffe; r2 = 0xffffffffffffffff;
++						r3 = 0xffffffffffffffff; r4 = 0xffffffff;
++						""",
++					List.of(
++						ev("r0", "0x100000000"),
++						ev("r5", "0x0"),
++						ev("r6", "0xfffffffe"),
++						ev("r7", "0x0"))),
++				new Case("oneLegTopBit", """
++						r1 = 0xfedcba9876543210; r2 = 0x123456789abcdef0;
++						r3 = 0x80000001; r4 = 0x0;
++						""",
++					List.of(
++						ev("r0", "0xeca864002468ad30"),
++						ev("r5", "0x2468acf0"),
++						ev("r6", "0x51eb84e0"),
++						ev("r7", "0x0"))),
++				new Case("twoLegs", """
++						r1 = 0xf0e1d2c3b4a59687; r2 = 0xfedcba9876543210;
++						r3 = 0x80000000ffffffff; r4 = 0x0;
++						""",
++					List.of(
++						ev("r0", "0xfdb9752cf13579cb"),
++						ev("r5", "0x1"),
++						ev("r6", "0x7d65ce25a5db1052"),
++						ev("r7", "0x0"))),
++				new Case("qHatRadix", """
++						r1 = 0x0; r2 = 0x8000000000000000;
++						r3 = 0x8000000000000001; r4 = 0x0;
++						""",
++					List.of(
++						ev("r0", "0xfffffffffffffffe"),
++						ev("r5", "0x0"),
++						ev("r6", "0x2"),
++						ev("r7", "0x0"))),
++				new Case("fourLegs", """
++						r1 = 0xfffffffffffffffd; r2 = 0xffffffffffffffff;
++						r3 = 0x1; r4 = 0x8000000000000000;
++						""",
++					List.of(
++						ev("r0", "0x1"),
++						ev("r5", "0x0"),
++						ev("r6", "0xfffffffffffffffc"),
++						ev("r7", "0x7fffffffffffffff")))));
++	}
++
+ 	@Test
+ 	public void testIntSRemOpGen() throws Exception {
+ 		runEquivalenceTest(translateSleigh(getLanguageID(), """
+@@ -3203,6 +3289,48 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r0", "0")))));
+ 	}
+ 
++	@Test
++	public void testIntSLessMpIntOpGenLowerLegs() throws Exception {
++		/**
++		 * Only the most-significant legs carry the signs. When they are equal, the legs below are
++		 * compared unsigned.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				temp1:9 = zext(r1);
++				temp2:9 = zext(r2);
++				r0 = temp1 s< temp2;
++				r3 = temp1 s<= temp2;
++				r4 = temp2 s< temp1;
++				r5 = temp2 s<= temp1;
++				temp3:9 = sext(r6);
++				temp4:9 = sext(r7);
++				r8 = temp3 s< temp4;
++				r9 = temp4 s< temp3;
++				"""),
++			List.of(
++				new Case("midLeg", """
++						r1 = 0x8000000000000000; r2 = 0x0000000100000000;
++						r6 = 0xffffffff80000000; r7 = 0xffffffff00000001;
++						""",
++					List.of(
++						ev("r0", "0"), ev("r3", "0"), ev("r4", "1"), ev("r5", "1"),
++						ev("r8", "0"), ev("r9", "1"))),
++				new Case("lowLeg", """
++						r1 = 0x80000000; r2 = 1;
++						r6 = 0x80000000; r7 = 1;
++						""",
++					List.of(
++						ev("r0", "0"), ev("r3", "0"), ev("r4", "1"), ev("r5", "1"),
++						ev("r8", "0"), ev("r9", "1"))),
++				new Case("eq", """
++						r1 = 0x8000000080000000; r2 = 0x8000000080000000;
++						r6 = 0x8000000080000000; r7 = 0x8000000080000000;
++						""",
++					List.of(
++						ev("r0", "0"), ev("r3", "1"), ev("r4", "0"), ev("r5", "1"),
++						ev("r8", "0"), ev("r9", "0")))));
++	}
++
+ 	@Test
+ 	public void testIntCarryOpGen() throws Exception {
+ 		runEquivalenceTest(translateSleigh(getLanguageID(), """
+@@ -3756,6 +3884,55 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r4", "-1")))));
+ 	}
+ 
++	@Test
++	public void testIntShiftRightMixedMpIntOpGen() throws Exception {
++		/**
++		 * Right shifts where only one of the value and the amount is an mp-int
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				temp1:9 = zext(r2);
++				r0l = r1l >> temp1;
++				r3l = r1l s>> temp1;
++				r4 = r1 s>> temp1;
++				temp2:9 = sext(r1);
++				temp3:9 = temp2 s>> r2;
++				r5 = temp3(0);
++				temp4:9 = temp2 s>> r2l;
++				r6 = temp4(1);
++				"""),
++			List.of(
++				new Case("small", """
++						r1 = 0xfedcba98f6543210;
++						r2 = 4;
++						""",
++					List.of(
++						ev("r0", "0x0f654321"),
++						ev("r3", "0xff654321"),
++						ev("r4", "0xffedcba98f654321"),
++						ev("r5", "0xffedcba98f654321"),
++						ev("r6", "0xffffedcba98f6543"))),
++				new Case("width", """
++						r1 = 0xfedcba98f6543210;
++						r2 = 0x40;
++						""",
++					List.of(
++						ev("r0", "0"),
++						ev("r3", "0xffffffff"),
++						ev("r4", "-1"),
++						ev("r5", "-1"),
++						ev("r6", "-1"))),
++				new Case("upperLeg", """
++						r1 = 0xfedcba98f6543210;
++						r2 = 0x100000000;
++						""",
++					List.of(
++						ev("r0", "0"),
++						ev("r3", "0xffffffff"),
++						ev("r4", "-1"),
++						ev("r5", "-1"),
++						ev("r6", "0xfffedcba98f65432")))));
++	}
++
+ 	@Test
+ 	public void testFloatAsOffset() throws Exception {
+ 		int fDot5 = Float.floatToRawIntBits(0.5f);
+-- 
+2.43.0
+

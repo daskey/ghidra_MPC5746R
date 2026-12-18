@@ -51,4 +51,4 @@ extends narrow values (see `tools/jit_check`):
   constant as positive. These are `zvneghs` (41), `zvabshs` (40), `zvneghos` (27), and the
   fractional multiplies and dot products (2 to 8 each).
 
-With `tools/jit_check/ghidra-jit-extension.patch` applied to Ghidra, all 156,000 match.
+With the patches in `tools/jit_check/patches` applied to Ghidra, all 156,000 match.

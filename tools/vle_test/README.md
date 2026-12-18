@@ -72,8 +72,8 @@ faults in how it extends narrow values (see `tools/jit_check`):
 | `extsb`, `extsb.`, `extsh`, `extsh.` | 36 of 1,956 | the same |
 | `sthbrx` with rS = rB | 2 of 480 | the same |
 
-With `tools/jit_check/ghidra-jit-extension.patch` applied to Ghidra, the JIT's results are
-the interpreter's: 142,954 agree with the model and none differ.
+With the patches in `tools/jit_check/patches` applied to Ghidra, the JIT's results are the
+interpreter's: 142,954 agree with the model and none differ.
 
 In an earlier run of 130,188 (283 mnemonics), Ghidra's own semantics for the instructions
 that `e200_isa.sinc` corrects gave 5,688 results that differ, all in these instructions of
