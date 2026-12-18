@@ -267,6 +267,34 @@ final class E200CodeGaps {
 			(flow.isTerminal() || flow.isJump());
 	}
 
+	/**
+	 * Whether a return or unconditional branch ends the code before {@code address}, right
+	 * before it or before a halfword of padding that aligns it to a word, as hand-written
+	 * routines are aligned: {@code se_nop}, the halfword 0 or erased bytes, of no data or
+	 * function
+	 */
+	private static boolean afterReturn(Listing listing, Memory memory, Address address) {
+		if (endsFlow(listing, address)) {
+			return true;
+		}
+		Address pad;
+		try {
+			pad = address.subtractNoWrap(2);
+			int halfword = memory.getShort(pad) & 0xffff;
+			if (halfword != 0 && halfword != SE_NOP && halfword != ERASED) {
+				return false;
+			}
+		}
+		catch (AddressOverflowException | MemoryAccessException e) {
+			return false;
+		}
+		CodeUnit unit = listing.getCodeUnitContaining(pad);
+		boolean free = unit == null || listing.isUndefined(pad, address.previous()) ||
+			unit instanceof Instruction && unit.getLength() == 2 &&
+				listing.getFunctionContaining(pad) == null;
+		return free && endsFlow(listing, pad);
+	}
+
 	/** Whether the address is undefined, or in an instruction of no function. */
 	private static boolean isFree(Listing listing, Address address) {
 		if (listing.isUndefined(address, address)) {
@@ -409,7 +437,12 @@ final class E200CodeGaps {
 	 * points to one by one decode as code too; so does code that writes a register compiled
 	 * code keeps without a stack frame. An empty handler, one return, matches no start
 	 * pattern, and the gap rule above takes it only in a gap that is all code; the table says
-	 * it is a function. Returns how many were created; {@code scheduled} are the entry points
+	 * it is a function. Code that analysis has already decoded, outside every function, right
+	 * after a return or unconditional branch, needs no column and may use the registers
+	 * compiled code keeps: a word that points to it is enough, as hand-written routines called
+	 * only through a table, such as the core self-test routines listed with their expected
+	 * signatures, have no entry point beside them and use every register. Returns how many
+	 * were created; {@code scheduled} are the entry points
 	 * of the functions the gap rule has just scheduled, not created yet, which need no table.
 	 */
 	static int findPointedFunctions(Program program, Collection<Address> scheduled,
@@ -420,7 +453,8 @@ final class E200CodeGaps {
 		AddressSetView executable = E200Code.executableMemory(program);
 		AddressSpace space = program.getAddressFactory().getDefaultAddressSpace();
 		// the free code that words point to, by the words; then the candidates with the
-		// strength of their column: 2 for a column of function entry points, 1 for an end
+		// strength of their column: 2 for a column of function entry points, 1 for an end,
+		// 0 for decoded code after a return or branch, which needs no column
 		Map<Address, List<Address>> words = new TreeMap<>();
 		Map<Address, Integer> candidates = new TreeMap<>();
 		byte[] bytes = new byte[CHUNK + 2 * REACH];
@@ -471,6 +505,16 @@ final class E200CodeGaps {
 				}
 			}
 		}
+		// Code that analysis has decoded, that no function holds and that starts where a
+		// return or branch ends the code before it, is a routine that only pointers reach,
+		// as the core self-test routines a table of routines and expected signatures lists:
+		// no column of entry points, as the words between the pointers are no addresses.
+		for (Address target : words.keySet()) {
+			if (!candidates.containsKey(target) && listing.getInstructionAt(target) != null &&
+				afterReturn(listing, memory, target)) {
+				candidates.put(target, 0);
+			}
+		}
 		if (candidates.isEmpty()) {
 			return 0;
 		}
@@ -483,9 +527,13 @@ final class E200CodeGaps {
 			monitor.checkCancelled();
 			Address entry = candidate.getKey();
 			AddressRange gap = freeRange(listing, entry, executable);
+			// decoded code after a return or branch may be hand-written, as the self-tests of
+			// the core, which write any register
+			boolean decoded =
+				listing.getInstructionAt(entry) != null && afterReturn(listing, memory, entry);
 			Map<Address, Integer> body = gap == null ? null
 					: followSubroutine(listing, disassembler, uses, entry, gap, Set.of(), 1,
-						true);
+						!decoded);
 			if (body == null ||
 				body.size() < MIN_INSTRUCTIONS && candidate.getValue() < 2 &&
 					!afterFunction(listing, entry) ||
@@ -503,6 +551,11 @@ final class E200CodeGaps {
 			Msg.info(E200Analyzer.class, "Found " + found + " functions that tables point to");
 		}
 		return found;
+	}
+
+	/** Whether an instruction is one that compiled code never holds, as {@code se_illegal} */
+	static boolean never(Instruction instruction) {
+		return NEVER.contains(instruction.getMnemonicString());
 	}
 
 	/** Fewest branches taken as a branch table */

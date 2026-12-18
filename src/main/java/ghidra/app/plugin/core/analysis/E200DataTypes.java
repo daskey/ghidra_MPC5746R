@@ -226,7 +226,8 @@ final class E200DataTypes {
 			}
 			int functionPointers = E200FunctionPointers.apply(program, monitor);
 			int fieldArrays = E200FieldArrays.apply(program, monitor);
-			int strayCode = E200Data.clearStrayCode(program, monitor);
+			int strayCode = E200Data.clearStrayCode(program, monitor) +
+				E200Data.clearIllegalRuns(program, monitor);
 			log(counts, functionPointers, fieldArrays, strayCode);
 		}
 		catch (CancelledException | InterruptedException e) {

@@ -179,8 +179,12 @@ each with an option:
   function. A pointer target within 8 bytes of the code, or inside it, that is no function
   says the bytes are data: the values of a table that a table of structures points to one by
   one (`04 04 00 04`) decode as code too; so does code that writes a register compiled code
-  keeps (r2, r13, r14-r31) without a stack frame to save it in. Each function these rules
-  find gets an analysis bookmark.
+  keeps (r2, r13, r14-r31) without a stack frame to save it in. Code that analysis has
+  already decoded outside every function, right after a return or unconditional branch (or
+  after the halfword of padding, `se_nop`, `0000` or erased, that aligns it to a word), needs
+  no column and may write any register: a word that points to it is enough, as for the
+  hand-written core self-test routines, which only a table of the routines and their expected
+  signatures points to. Each function these rules find gets an analysis bookmark.
 - **Calling conventions for kept registers** (`E200KeptRegisters.java`): e200 compilers
   know which volatile registers (r0, r3-r12) the functions they compile change, and keep
   values in the others across calls, which the decompiler showed as `extraout_` variables.
@@ -351,7 +355,9 @@ functions, runs the parts below in rounds and logs what they did:
   instructions that lie between data, apart from those with a label of the user's or of
   analysis (an interrupt vector), and the "Found Code" bookmarks where data replaced code.
   Runs next to code stay: the targets of computed branches, as an unrolled compare loop
-  entered in the middle, and the functions whose address code takes.
+  entered in the middle, and the functions whose address code takes. A run of instructions
+  of no function that holds an `se_illegal`, the halfword 0, which compiled code never holds,
+  is data wherever it lies and is cleared too, unless code outside the run flows into it.
 - **Pointers to functions** (`E200FunctionPointers.java`): a pointer in flash, an element of
   an array of pointers or a pointer field of a structure whose values are all entry points of
   functions (or null) gets a pointer to a function definition: the functions' signature where
