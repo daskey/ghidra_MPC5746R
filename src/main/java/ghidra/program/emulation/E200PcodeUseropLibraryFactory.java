@@ -51,7 +51,10 @@ import ghidra.program.model.pcode.Varnode;
  * which is not modelled: a load returns the value in memory, which is what the device returns
  * too, but leaves memory as it is.</li>
  * <li>Performance monitor registers hold what {@code mtpmr} writes; counters do not count.</li>
- * <li>{@code efscfh} and {@code efscth} convert between single and IEEE binary16.</li>
+ * <li>The EFPU2 arithmetic, fused multiply-add, compare, sign and float-to-integer
+ * instructions give the results the EFPU2 gives (see {@link Efpu2}): no infinities, NaNs or
+ * denormals, saturation, one rounding in the fused forms. {@code efscfh} and {@code efscth}
+ * convert between single and IEEE binary16.</li>
  * <li>A system call, an illegal instruction, a trap whose condition holds, {@code wait} and
  * the instructions the e200z4 does not implement (the TLB instructions, which an MPU core lacks,
  * and the string instructions {@code lswx} and {@code stswx}) stop the emulator through
@@ -456,6 +459,131 @@ public class E200PcodeUseropLibraryFactory implements PcodeUseropLibraryFactory 
 		@PcodeUserop(functional = true, hasSideEffects = false, signed = false)
 		public int convertFloatToHalf(int single) {
 			return Float.floatToFloat16(Float.intBitsToFloat(single)) & 0xFFFF;
+		}
+
+		// ---- EFPU2 arithmetic, compares and conversions (Efpu2) -------------------------
+		// Each takes the result of the p-code float operation before it, which the
+		// callotherfixups of the compiler specification hand the decompiler, and computes the
+		// EFPU2's result from the operands that follow
+
+		/** {@code efsadd} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatAdd(int plain, int a, int b) {
+			return Efpu2.add(a, b);
+		}
+
+		/** {@code efssub} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatSubtract(int plain, int a, int b) {
+			return Efpu2.subtract(a, b);
+		}
+
+		/** {@code efsmul} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatMultiply(int plain, int a, int b) {
+			return Efpu2.multiply(a, b);
+		}
+
+		/** {@code efsdiv} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatDivide(int plain, int a, int b) {
+			return Efpu2.divide(a, b);
+		}
+
+		/** {@code efsmadd} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatMultiplyAdd(int plain, int a, int b, int d) {
+			return Efpu2.multiplyAdd(a, b, d);
+		}
+
+		/** {@code efsmsub} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatMultiplySubtract(int plain, int a, int b, int d) {
+			return Efpu2.multiplySubtract(a, b, d);
+		}
+
+		/** {@code efsnmadd} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatNegativeMultiplyAdd(int plain, int a, int b, int d) {
+			return Efpu2.negativeMultiplyAdd(a, b, d);
+		}
+
+		/** {@code efsnmsub} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatNegativeMultiplySubtract(int plain, int a, int b, int d) {
+			return Efpu2.negativeMultiplySubtract(a, b, d);
+		}
+
+		/** {@code efsabs} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatAbsolute(int plain, int a) {
+			return Efpu2.absolute(a);
+		}
+
+		/** {@code efsnabs} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatNegativeAbsolute(int plain, int a) {
+			return Efpu2.negativeAbsolute(a);
+		}
+
+		/** {@code efsneg} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int floatNegate(int plain, int a) {
+			return Efpu2.negate(a);
+		}
+
+		/** {@code efscmpgt, efststgt} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public boolean floatCompareGreater(int plain, int a, int b) {
+			return Efpu2.greater(a, b);
+		}
+
+		/** {@code efscmplt, efststlt} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public boolean floatCompareLess(int plain, int a, int b) {
+			return Efpu2.less(a, b);
+		}
+
+		/** {@code efscmpeq, efststeq} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public boolean floatCompareEqual(int plain, int a, int b) {
+			return Efpu2.equal(a, b);
+		}
+
+		/** {@code efsctui} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int convertFloatToUnsignedInteger(int plain, int b) {
+			return Efpu2.toInteger(b, false, false, false);
+		}
+
+		/** {@code efsctsi} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int convertFloatToSignedInteger(int plain, int b) {
+			return Efpu2.toInteger(b, true, false, false);
+		}
+
+		/** {@code efsctuf} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int convertFloatToUnsignedFraction(int plain, int b) {
+			return Efpu2.toInteger(b, false, true, false);
+		}
+
+		/** {@code efsctsf} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int convertFloatToSignedFraction(int plain, int b) {
+			return Efpu2.toInteger(b, true, true, false);
+		}
+
+		/** {@code efsctuiz} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int convertFloatToUnsignedIntegerTowardZero(int plain, int b) {
+			return Efpu2.toInteger(b, false, false, true);
+		}
+
+		/** {@code efsctsiz} */
+		@PcodeUserop(functional = true, hasSideEffects = false)
+		public int convertFloatToSignedIntegerTowardZero(int plain, int b) {
+			return Efpu2.toInteger(b, true, false, true);
 		}
 	}
 }
