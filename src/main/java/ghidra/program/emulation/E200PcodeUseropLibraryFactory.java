@@ -58,8 +58,10 @@ import ghidra.program.model.pcode.Varnode;
  * <li>A system call, an illegal instruction, a trap whose condition holds, {@code wait} and
  * the instructions the e200z4 does not implement (the TLB instructions, which an MPU core lacks,
  * and the string instructions {@code lswx} and {@code stswx}) stop the emulator through
- * {@code emu_swi()}, as a software interrupt. Resuming continues with the next instruction
- * and the destination register unchanged.</li>
+ * {@code emu_swi()}, as a software interrupt. In {@code PcodeEmulator}, resuming continues
+ * with the next instruction and the destination register unchanged. The JIT emulator stops
+ * with the counter on the instruction, so resuming runs it again: set the counter past it to
+ * go on.</li>
  * </ul>
  */
 @UseropLibrary(id = "mpc5746r.e200")

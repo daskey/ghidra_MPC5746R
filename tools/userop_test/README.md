@@ -1,7 +1,8 @@
 # Userop library tests
 
 `RunUseropTests.java` runs instructions whose semantics are named p-code operations (userops)
-in Ghidra's `PcodeEmulator` and checks what this extension's userop library,
+in Ghidra's `PcodeEmulator`, or with the argument `jit` in its JIT-accelerated form
+(`JitPcodeEmulator`), and checks what this extension's userop library,
 `E200PcodeUseropLibraryFactory` (`mpc5746r.e200`), makes them do:
 
 - `wrteei` and `wrtee` write MSR[EE] and nothing else;
@@ -37,7 +38,10 @@ python -c "open('blank.bin', 'wb').write(bytes(0x1000))"
     -scriptPath <repo>/tools/userop_test -postScript RunUseropTests.java -deleteProject
 ```
 
+For the JIT, add `jit` after `RunUseropTests.java`. Each instruction of a case then gets a
+passage of its own, and a step runs one passage.
+
 It prints each failed check and the number of checks, and the script fails if any check
-failed. On Ghidra built from source at 795a611 all 9,518 checks pass. Without the library,
+failed. On Ghidra built from source at 795a611 all 9,518 checks pass, in both emulators. Without the library,
 the emulator stops at the first instruction,
 `wrteei`, because its userop is not defined.
