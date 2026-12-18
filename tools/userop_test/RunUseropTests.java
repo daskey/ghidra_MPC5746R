@@ -1,5 +1,6 @@
-// Runs instructions whose semantics are p-code operations (userops) in Ghidra's PcodeEmulator
-// and checks what this extension's userop library (mpc5746r.e200) makes them do: MSR[EE]
+// Runs instructions whose semantics are p-code operations (userops) in Ghidra's PcodeEmulator,
+// or with the argument "jit" in its JIT-accelerated form (JitPcodeEmulator), and checks what
+// this extension's userop library (mpc5746r.e200) makes them do: MSR[EE]
 // writes, interrupt returns, barriers, the MPU table, decorated storage, traps and system calls,
 // dcbz, the performance monitor registers, the half-precision conversions and the EFPU2
 // arithmetic, compares and conversions. It also checks the reservation that lwarx sets for
@@ -8,8 +9,11 @@
 // Each case decodes its instruction words with the current program's language and checks the
 // mnemonic first, so a case cannot pass on a different instruction. Run it on a blank program
 // of PowerPC:BE:32:VLE-e200 (see README.md). It prints one line per failed check and a total,
-// and fails the script if a check failed.
+// and fails the script if a check failed. For the JIT, each instruction of a program gets a
+// passage of its own, translated from the last to the first so that each ends at the next, and
+// a step runs one passage.
 //@category Test
+import java.lang.invoke.MethodHandles;
 import java.math.BigInteger;
 import java.util.*;
 import java.util.function.*;
@@ -20,6 +24,8 @@ import ghidra.app.util.PseudoDisassembler;
 import ghidra.app.util.PseudoInstruction;
 import ghidra.pcode.emu.PcodeEmulator;
 import ghidra.pcode.emu.PcodeThread;
+import ghidra.pcode.emu.jit.*;
+import ghidra.pcode.emu.jit.JitPassage.AddrCtx;
 import ghidra.pcode.exec.*;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSpace;
@@ -29,14 +35,21 @@ public class RunUseropTests extends GhidraScript {
 	static final long CODE = 0x10000000L;
 	static final long DATA = 0x40000000L;
 
+	/** The JIT's defaults, except that a passage holds one stride */
+	static final JitConfiguration ONE_INSTRUCTION =
+		new JitConfiguration(1, 5000, 1, true, true, true, true, false);
+
 	private SleighLanguage language;
 	private AddressSpace ram;
+	private boolean jit;
 	private int checks;
 	private final List<String> failures = new ArrayList<>();
 
-	/** The p-code emulator with one thread, the code at CODE */
+	/** The emulator with one thread, the code at CODE */
 	class Machine {
-		final PcodeEmulator emulator = new PcodeEmulator(language);
+		final PcodeEmulator emulator = jit
+				? new JitPcodeEmulator(language, ONE_INSTRUCTION, MethodHandles.lookup())
+				: new PcodeEmulator(language);
 		final PcodeThread<byte[]> thread = emulator.newThread();
 		final BytesPcodeArithmetic arithmetic = BytesPcodeArithmetic.forLanguage(language);
 		/** Stopped on a software interrupt (emu_swi) */
@@ -56,7 +69,21 @@ public class RunUseropTests extends GhidraScript {
 			check(name, "decodes as " + mnemonic, decoded.equals(mnemonic), decoded);
 			codeAddress = CODE + 0x100L * programs++;
 			write(codeAddress, bytes);
-			return again();
+			again();
+			if (thread instanceof JitPcodeThread t) {
+				// a stride ends where an entry exists: translate from the end backwards
+				List<Long> starts = new ArrayList<>();
+				long address = codeAddress;
+				for (int w : words) {
+					starts.add(address);
+					address += (w & 0xFFFF0000) == 0 ? 2 : 4;
+				}
+				starts.add(address);
+				for (int i = starts.size() - 1; i >= 0; i--) {
+					t.getEntry(new AddrCtx(t.getContext(), ram.getAddress(starts.get(i))));
+				}
+			}
+			return this;
 		}
 
 		/** The PC back on the last program, in VLE mode */
@@ -91,7 +118,12 @@ public class RunUseropTests extends GhidraScript {
 		/** Step one instruction; interrupted if it stopped on a software interrupt (emu_swi) */
 		Machine step() {
 			try {
-				thread.stepInstruction();
+				if (thread instanceof JitPcodeThread t) {
+					t.getEntry(new AddrCtx(t.getContext(), t.getCounter())).run();
+				}
+				else {
+					thread.stepInstruction();
+				}
 				interrupted = false;
 			}
 			catch (InterruptPcodeExecutionException e) {
@@ -155,6 +187,7 @@ public class RunUseropTests extends GhidraScript {
 	protected void run() throws Exception {
 		language = (SleighLanguage) currentProgram.getLanguage();
 		ram = language.getDefaultSpace();
+		jit = Arrays.asList(getScriptArgs()).contains("jit");
 
 		PcodeUseropLibrary<byte[]> library = PcodeUseropLibraryFactory
 				.createUseropLibraryForLanguage(language,
@@ -179,7 +212,8 @@ public class RunUseropTests extends GhidraScript {
 		for (String failure : failures) {
 			println("FAIL " + failure);
 		}
-		println("%d checks, %d failed".formatted(checks, failures.size()));
+		println("%d checks, %d failed in %s".formatted(checks, failures.size(),
+			jit ? "JitPcodeEmulator" : "PcodeEmulator"));
 		if (!failures.isEmpty()) {
 			throw new AssertionError(failures.size() + " userop checks failed");
 		}
