@@ -1,7 +1,10 @@
 // Runs instructions whose semantics are p-code operations (userops) in Ghidra's PcodeEmulator
 // and checks what this extension's userop library (mpc5746r.e200) makes them do: MSR[EE]
 // writes, interrupt returns, barriers, the MPU table, decorated storage, traps and system calls,
-// dcbz, the performance monitor registers and the half-precision conversions.
+// dcbz, the performance monitor registers, the half-precision conversions and the EFPU2
+// arithmetic, compares and conversions. The cases that need only registers and memory run in
+// the deprecated emulator behind EmulatorHelper as well, which this extension's
+// E200EmulateInstructionStateModifier serves.
 //
 // Each case decodes its instruction words with the current program's language and checks the
 // mnemonic first, so a case cannot pass on a different instruction. Run it on a blank program
@@ -10,7 +13,9 @@
 //@category Test
 import java.math.BigInteger;
 import java.util.*;
+import java.util.function.*;
 
+import ghidra.app.emulator.EmulatorHelper;
 import ghidra.app.plugin.processors.sleigh.SleighLanguage;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.PseudoDisassembler;
@@ -30,14 +35,15 @@ public class RunUseropTests extends GhidraScript {
 	private AddressSpace ram;
 	private int checks;
 	private final List<String> failures = new ArrayList<>();
+	/** Whether the cases run in the deprecated emulator rather than the PcodeEmulator */
+	private boolean legacy;
 
 	/** One emulator with one thread, the code at CODE */
-	class Machine {
-		final PcodeEmulator emulator = new PcodeEmulator(language);
-		final PcodeThread<byte[]> thread = emulator.newThread();
-		final BytesPcodeArithmetic arithmetic = BytesPcodeArithmetic.forLanguage(language);
+	abstract class Machine {
+		/** Stopped on a software interrupt (emu_swi), or with an error in the deprecated one */
 		boolean interrupted;
 		int programs;
+		long codeAddress;
 
 		/**
 		 * Put the instruction words in memory and the PC on them: at CODE, then 0x100 further on
@@ -49,36 +55,67 @@ public class RunUseropTests extends GhidraScript {
 					.disassemble(currentProgram.getMinAddress(), bytes);
 			String decoded = instruction == null ? "(nothing)" : instruction.getMnemonicString();
 			check(name, "decodes as " + mnemonic, decoded.equals(mnemonic), decoded);
-			long address = CODE + 0x100L * programs++;
-			write(address, bytes);
-			thread.overrideCounter(ram.getAddress(address));
+			codeAddress = CODE + 0x100L * programs++;
+			write(codeAddress, bytes);
+			return again();
+		}
+
+		/** The PC back on the last program */
+		abstract Machine again();
+
+		abstract Machine set(String register, long value);
+
+		abstract long get(String register);
+
+		abstract void write(long address, byte[] bytes);
+
+		abstract long read(long address, int size);
+
+		abstract Machine step();
+
+		abstract long pc();
+	}
+
+	class Emulated extends Machine {
+		final PcodeEmulator emulator = new PcodeEmulator(language);
+		final PcodeThread<byte[]> thread = emulator.newThread();
+		final BytesPcodeArithmetic arithmetic = BytesPcodeArithmetic.forLanguage(language);
+
+		@Override
+		Machine again() {
+			thread.overrideCounter(ram.getAddress(codeAddress));
 			thread.overrideContextWithDefault();
 			return this;
 		}
 
+		@Override
 		Machine set(String register, long value) {
 			Register r = register(register);
 			thread.getState().setVar(r, arithmetic.fromConst(value, r.getMinimumByteSize()));
 			return this;
 		}
 
+		@Override
 		long get(String register) {
 			Register r = register(register);
 			byte[] value = thread.getState().getVar(r, PcodeExecutorStatePiece.Reason.INSPECT);
 			return arithmetic.toLong(value, PcodeArithmetic.Purpose.INSPECT);
 		}
 
+		@Override
 		void write(long address, byte[] bytes) {
 			emulator.getSharedState().setVar(ram, address, bytes.length, true, bytes);
 		}
 
+		@Override
 		long read(long address, int size) {
 			byte[] bytes = emulator.getSharedState()
 					.getVar(ram, address, size, true, PcodeExecutorStatePiece.Reason.INSPECT);
 			return new BigInteger(1, bytes).longValue();
 		}
 
-		/** Step one instruction; true if it stopped on a software interrupt (emu_swi) */
+		/** Step one instruction; interrupted if it stopped on a software interrupt (emu_swi) */
+		@Override
 		Machine step() {
 			try {
 				thread.stepInstruction();
@@ -90,9 +127,68 @@ public class RunUseropTests extends GhidraScript {
 			return this;
 		}
 
+		@Override
 		long pc() {
 			return thread.getCounter().getOffset();
 		}
+	}
+
+	/** The deprecated emulator, which reads the processor's emulateInstructionStateModifierClass */
+	@SuppressWarnings("removal")
+	class Legacy extends Machine {
+		final EmulatorHelper helper = new EmulatorHelper(currentProgram);
+
+		@Override
+		Machine again() {
+			helper.writeRegister(helper.getPCRegister(), BigInteger.valueOf(codeAddress));
+			return this;
+		}
+
+		@Override
+		Machine set(String register, long value) {
+			helper.writeRegister(register(register), BigInteger.valueOf(value));
+			return this;
+		}
+
+		@Override
+		long get(String register) {
+			return helper.readRegister(register(register)).longValue();
+		}
+
+		@Override
+		void write(long address, byte[] bytes) {
+			helper.writeMemory(ram.getAddress(address), bytes);
+		}
+
+		@Override
+		long read(long address, int size) {
+			return new BigInteger(1, helper.readMemory(ram.getAddress(address), size)).longValue();
+		}
+
+		/** Step one instruction; interrupted if the emulator stopped with an error */
+		@Override
+		Machine step() {
+			try {
+				interrupted = !helper.step(monitor);
+			}
+			catch (Exception e) {
+				interrupted = true;
+			}
+			if (interrupted) {
+				failures.add("deprecated emulator at 0x" + Long.toHexString(codeAddress) + ": " +
+					helper.getLastError());
+			}
+			return this;
+		}
+
+		@Override
+		long pc() {
+			return helper.readRegister(helper.getPCRegister()).longValue();
+		}
+	}
+
+	Machine machine() {
+		return legacy ? new Legacy() : new Emulated();
 	}
 
 	Register register(String name) {
@@ -158,6 +254,21 @@ public class RunUseropTests extends GhidraScript {
 		mpu();
 		performanceMonitor();
 		halfPrecision();
+		efpu2();
+		efpu2AgainstJava(new Random(5746), 400);
+
+		// The deprecated emulator: the cases that need only registers and memory
+		int before = checks;
+		legacy = true;
+		msr();
+		interruptReturns();
+		barriers();
+		decoratedStorage();
+		cache();
+		halfPrecision();
+		efpu2();
+		efpu2AgainstJava(new Random(5746), 100);
+		println("%d of the checks in the deprecated emulator".formatted(checks - before));
 
 		for (String failure : failures) {
 			println("FAIL " + failure);
@@ -169,17 +280,17 @@ public class RunUseropTests extends GhidraScript {
 	}
 
 	void msr() throws Exception {
-		Machine m = new Machine().code("wrteei 1", "wrteei", 0x7C008146).set("MSR", 0x1000).step();
+		Machine m = machine().code("wrteei 1", "wrteei", 0x7C008146).set("MSR", 0x1000).step();
 		expect("wrteei 1", "MSR", m.get("MSR"), 0x9000);
 		expect("wrteei 1", "next PC", m.pc(), CODE + 4);
-		m = new Machine().code("wrteei 0", "wrteei", 0x7C000146).set("MSR", 0xFFFFFFFFL).step();
+		m = machine().code("wrteei 0", "wrteei", 0x7C000146).set("MSR", 0xFFFFFFFFL).step();
 		expect("wrteei 0", "MSR", m.get("MSR"), 0xFFFF7FFFL);
-		m = new Machine().code("wrtee r3", "wrtee", 0x7C600106)
+		m = machine().code("wrtee r3", "wrtee", 0x7C600106)
 				.set("MSR", 0x1000)
 				.set("r3", 0xFFFFFFFFL)
 				.step();
 		expect("wrtee r3", "MSR", m.get("MSR"), 0x9000);
-		m = new Machine().code("wrtee r3", "wrtee", 0x7C600106)
+		m = machine().code("wrtee r3", "wrtee", 0x7C600106)
 				.set("MSR", 0x9000)
 				.set("r3", 0x7FFF)
 				.step();
@@ -191,7 +302,7 @@ public class RunUseropTests extends GhidraScript {
 			{ "se_rfci", "9", "CSRR0", "CSRR1" }, { "se_rfdi", "10", "DSRR0", "DSRR1" },
 			{ "se_rfmci", "11", "MCSRR0", "MCSRR1" }, { "se_rfgi", "12", "spr17a", "spr17b" } };
 		for (String[] r : returns) {
-			Machine m = new Machine().code(r[0], r[0], Integer.parseInt(r[1]))
+			Machine m = machine().code(r[0], r[0], Integer.parseInt(r[1]))
 					.set("MSR", 0x8000)
 					.set(r[2], 0x00ABCDE0L)
 					.set(r[3], 0x00029200L)
@@ -208,7 +319,7 @@ public class RunUseropTests extends GhidraScript {
 			PseudoInstruction decoded = new PseudoDisassembler(currentProgram)
 					.disassemble(currentProgram.getMinAddress(), encode(word));
 			String mnemonic = decoded == null ? "(nothing)" : decoded.getMnemonicString();
-			Machine m = new Machine().code(mnemonic, mnemonic, word).set("r3", 5).step();
+			Machine m = machine().code(mnemonic, mnemonic, word).set("r3", 5).step();
 			check(mnemonic, "no interrupt", !m.interrupted, "an interrupt");
 			expect(mnemonic, "next PC", m.pc(), CODE + ((word & 0xFFFF0000) == 0 ? 2 : 4));
 			expect(mnemonic, "r3", m.get("r3"), 5);
@@ -219,28 +330,28 @@ public class RunUseropTests extends GhidraScript {
 		Object[][] interrupts = { { "se_sc", 0x0002 }, { "e_sc", 0x7C000048 },
 			{ "se_illegal", 0x0000 }, { "wait", 0x7C00007C } };
 		for (Object[] i : interrupts) {
-			Machine m = new Machine().code((String) i[0], (String) i[0], (Integer) i[1]).step();
+			Machine m = machine().code((String) i[0], (String) i[0], (Integer) i[1]).step();
 			check((String) i[0], "an interrupt", m.interrupted, "none");
 		}
 		// tweq r3,r4 (tw 4) traps when r3 == r4, twlt (16) when r3 < r4 signed, twllt (2)
 		// when r3 < r4 unsigned
-		Machine m = new Machine().code("tweq (equal)", "tweq", 0x7C832008)
+		Machine m = machine().code("tweq (equal)", "tweq", 0x7C832008)
 				.set("r3", 7)
 				.set("r4", 7)
 				.step();
 		check("tweq (equal)", "an interrupt", m.interrupted, "none");
-		m = new Machine().code("tweq (different)", "tweq", 0x7C832008)
+		m = machine().code("tweq (different)", "tweq", 0x7C832008)
 				.set("r3", 7)
 				.set("r4", 8)
 				.step();
 		check("tweq (different)", "no interrupt", !m.interrupted, "an interrupt");
 		expect("tweq (different)", "next PC", m.pc(), CODE + 4);
-		m = new Machine().code("twlt (signed less)", "twlt", 0x7E032008)
+		m = machine().code("twlt (signed less)", "twlt", 0x7E032008)
 				.set("r3", 0xFFFFFFFFL)
 				.set("r4", 1)
 				.step();
 		check("twlt (signed less)", "an interrupt", m.interrupted, "none");
-		m = new Machine().code("twllt (unsigned less)", "twllt", 0x7C432008)
+		m = machine().code("twllt (unsigned less)", "twllt", 0x7C432008)
 				.set("r3", 0xFFFFFFFFL)
 				.set("r4", 1)
 				.step();
@@ -253,7 +364,7 @@ public class RunUseropTests extends GhidraScript {
 			{ "lwdx", 0x7C642C86, 0x55667788L }, { "lbdcbx", 0x7C642C04, 0x55L },
 			{ "lhdcbx", 0x7C642C44, 0x5566L }, { "lwdcbx", 0x7C642C84, 0x55667788L } };
 		for (Object[] l : loads) {
-			Machine m = new Machine().code((String) l[0], (String) l[0], (Integer) l[1])
+			Machine m = machine().code((String) l[0], (String) l[0], (Integer) l[1])
 					.set("r3", 0xFFFFFFFFL)
 					.set("r4", 0x5000005AL)
 					.set("r5", DATA + 4);
@@ -269,7 +380,7 @@ public class RunUseropTests extends GhidraScript {
 			{ "sthdcbx", 0x7C642D44, 2, 0x11223344A9AA7788L },
 			{ "stwdcbx", 0x7C642D84, 4, 0x11223344A7A8A9AAL } };
 		for (Object[] s : stores) {
-			Machine m = new Machine().code((String) s[0], (String) s[0], (Integer) s[1])
+			Machine m = machine().code((String) s[0], (String) s[0], (Integer) s[1])
 					.set("r3", 0xA7A8A9AAL)
 					.set("r4", 0x50000000L)
 					.set("r5", DATA + 4);
@@ -283,7 +394,7 @@ public class RunUseropTests extends GhidraScript {
 		// dcbz r0,r4 clears the 32-byte line holding r4
 		byte[] ones = new byte[96];
 		Arrays.fill(ones, (byte) 0xFF);
-		Machine m = new Machine().code("dcbz", "dcbz", 0x7C0027EC).set("r4", DATA + 0x2B);
+		Machine m = machine().code("dcbz", "dcbz", 0x7C0027EC).set("r4", DATA + 0x2B);
 		m.write(DATA, ones);
 		m.step();
 		expect("dcbz", "the line before", m.read(DATA + 0x18, 8), 0xFFFFFFFFFFFFFFFFL);
@@ -294,7 +405,7 @@ public class RunUseropTests extends GhidraScript {
 			{ "dcbt", 0x7C00222C }, { "dcbtst", 0x7C0021EC }, { "icbi", 0x7C0027AC },
 			{ "dcbi", 0x7C0023AC } };
 		for (Object[] h : hints) {
-			m = new Machine().code((String) h[0], (String) h[0], (Integer) h[1])
+			m = machine().code((String) h[0], (String) h[0], (Integer) h[1])
 					.set("r4", DATA);
 			m.write(DATA, ones);
 			m.step();
@@ -305,7 +416,7 @@ public class RunUseropTests extends GhidraScript {
 
 	void mpu() throws Exception {
 		// mpuwe with MAS0 = VALID, IPROT, SEL=2, ESEL=1; then mpure of the same entry
-		Machine m = new Machine().code("mpuwe", "mpuwe", 0x7E0007A4)
+		Machine m = machine().code("mpuwe", "mpuwe", 0x7E0007A4)
 				.set("MAS0", 0xE0010F30L)
 				.set("MAS1", 0x00000000L)
 				.set("MAS2", 0x0FFFFFFFL)
@@ -328,12 +439,12 @@ public class RunUseropTests extends GhidraScript {
 
 	void performanceMonitor() throws Exception {
 		// mtpmr 16,r3 then mfpmr r5,16
-		Machine m = new Machine().code("mtpmr", "mtpmr", 0x7C70039C)
+		Machine m = machine().code("mtpmr", "mtpmr", 0x7C70039C)
 				.set("r3", 0xDEADBEEFL)
 				.step();
 		m.code("mfpmr", "mfpmr", 0x7CB0029C).set("r5", 0).step();
 		expect("mfpmr", "r5", m.get("r5"), 0xDEADBEEFL);
-		m = new Machine().code("mfpmr (never written)", "mfpmr", 0x7CB1029C)
+		m = machine().code("mfpmr (never written)", "mfpmr", 0x7CB1029C)
 				.set("r5", 7)
 				.step();
 		expect("mfpmr (never written)", "r5", m.get("r5"), 0);
@@ -344,7 +455,7 @@ public class RunUseropTests extends GhidraScript {
 		long[][] toSingle = { { 0x3C00, 0x3F800000L }, { 0xC000, 0xC0000000L },
 			{ 0x7BFF, 0x477FE000L }, { 0x0001, 0x33800000L } };
 		for (long[] c : toSingle) {
-			Machine m = new Machine().code("efscfh", "efscfh", 0x106422D1)
+			Machine m = machine().code("efscfh", "efscfh", 0x106422D1)
 					.set("r4", 0xABCD0000L | c[0])
 					.step();
 			expect("efscfh 0x" + Long.toHexString(c[0]), "r3", m.get("r3"), c[1]);
@@ -352,11 +463,420 @@ public class RunUseropTests extends GhidraScript {
 		long[][] toHalf = { { 0x3F800000L, 0x3C00 }, { 0x3F801000L, 0x3C00 },
 			{ 0x3F803000L, 0x3C02 }, { 0xC0000000L, 0xC000 } };
 		for (long[] c : toHalf) {
-			Machine m = new Machine().code("efscth", "efscth", 0x106422D5)
+			Machine m = machine().code("efscth", "efscth", 0x106422D5)
 					.set("r3", 0xFFFFFFFFL)
 					.set("r4", c[0])
 					.step();
 			expect("efscth 0x" + Long.toHexString(c[0]), "r3", m.get("r3"), c[1]);
 		}
+	}
+
+	// Single-precision values
+	static final long ZERO = 0, NZERO = 0x80000000L, DEN = 1, NDEN = 0x80000001L,
+			MINN = 0x00800000L, HALF = 0x3F000000L, ONE = 0x3F800000L, NONE = 0xBF800000L,
+			TWO = 0x40000000L, THREE = 0x40400000L, MAX = 0x7F7FFFFFL, NMAX = 0xFF7FFFFFL,
+			INF = 0x7F800000L, NINF = 0xFF800000L, NAN = 0x7FC00000L, NNAN = 0xFFC00000L;
+	/** What the operands an instruction does not read hold */
+	static final long JUNK = 0x5A5A5A5AL;
+
+	/**
+	 * One EFPU2 instruction in a machine of its own, run as often as asked: rD is r3, rA r4 and
+	 * rB r5, and the compares write cr1
+	 */
+	class Op {
+		final String mnemonic;
+		final Machine machine;
+		final boolean compare;
+		int failed;
+
+		Op(String mnemonic, int word) throws Exception {
+			this.mnemonic = mnemonic;
+			compare = mnemonic.startsWith("efscmp") || mnemonic.startsWith("efstst");
+			machine = machine().code(mnemonic, mnemonic, word);
+		}
+
+		/** The instruction on rA = a, rB = b and rD = d: r3, or for a compare cr1's GT bit */
+		void expect(long a, long b, long d, long expected) {
+			// a compare writes only the GT bit of cr1: start it at the other value
+			machine.set("r3", d)
+					.set("r4", a)
+					.set("r5", b)
+					.set("cr1", compare && expected == 0 ? 0xF : 0)
+					.again()
+					.step();
+			long actual = compare ? machine.get("cr1") >> 2 & 1 : machine.get("r3");
+			checks++;
+			if (actual != expected && failed++ < 10) {
+				failures.add("%s rA=%08x rB=%08x rD=%08x: expected %x, got %x"
+						.formatted(mnemonic, a, b, d, expected, actual));
+			}
+		}
+
+		void binary(long a, long b, long expected) {
+			expect(a, b, JUNK, expected);
+		}
+
+		/** efsabs, efsnabs and efsneg read rA */
+		void unary(long a, long expected) {
+			expect(a, JUNK, JUNK, expected);
+		}
+
+		/** The conversions read rB */
+		void convert(long b, long expected) {
+			expect(JUNK, b, JUNK, expected);
+		}
+	}
+
+	/** Cases from the SPE PEM's results tables and EB689 for the fused forms */
+	void efpu2() throws Exception {
+		// Huge operands (infinities, NaNs) act as the largest number of their sign, tiny ones
+		// (zeros, denormals) as zero; results that overflow saturate, results below the normal
+		// range are zeros
+		Op add = new Op("efsadd", 0x10642AC0);
+		add.binary(ONE, TWO, THREE);
+		add.binary(MAX, MAX, MAX);
+		add.binary(NMAX, NMAX, NMAX);
+		add.binary(INF, ONE, MAX);
+		add.binary(NINF, ONE, NMAX);
+		add.binary(ONE, NAN, MAX);
+		add.binary(ONE, NNAN, NMAX);
+		add.binary(NAN, NINF, MAX);
+		add.binary(DEN, ONE, ONE);
+		add.binary(DEN, DEN, ZERO);
+		add.binary(NDEN, NZERO, NZERO);
+		add.binary(NZERO, ZERO, ZERO);
+		add.binary(ONE, NONE, ZERO);
+		add.binary(0x00800001L, 0x80800000L, ZERO); // 2^-149: below the normal range
+		add.binary(0x80800001L, 0x00800000L, NZERO);
+		add.binary(ONE, 0x33800000L, ONE); // a tie: to even
+		add.binary(0x3F800001L, 0x33800000L, 0x3F800002L);
+
+		Op sub = new Op("efssub", 0x10642AC1);
+		sub.binary(THREE, ONE, TWO);
+		sub.binary(INF, ONE, MAX);
+		sub.binary(ONE, INF, NMAX);
+		sub.binary(ONE, NNAN, MAX);
+		sub.binary(NZERO, ZERO, NZERO);
+		sub.binary(NMAX, MAX, NMAX);
+		sub.binary(ONE, ONE, ZERO);
+
+		Op mul = new Op("efsmul", 0x10642AC8);
+		mul.binary(TWO, THREE, 0x40C00000L);
+		mul.binary(MAX, TWO, MAX);
+		mul.binary(INF, DEN, ZERO);
+		mul.binary(NINF, ZERO, NZERO);
+		mul.binary(NAN, NINF, NMAX);
+		mul.binary(MINN, HALF, ZERO);
+		mul.binary(0x80800000L, HALF, NZERO);
+
+		Op div = new Op("efsdiv", 0x10642AC9);
+		div.binary(0x40C00000L, THREE, TWO);
+		div.binary(ONE, ZERO, MAX);
+		div.binary(NONE, ZERO, NMAX);
+		div.binary(ONE, DEN, MAX);
+		div.binary(ZERO, ZERO, MAX);
+		div.binary(INF, INF, ZERO);
+		div.binary(NAN, TWO, MAX);
+		div.binary(TWO, NAN, ZERO);
+		div.binary(ONE, THREE, 0x3EAAAAABL);
+		div.binary(MAX, HALF, MAX);
+		div.binary(MINN, TWO, ZERO);
+
+		// The fused forms round once
+		Op madd = new Op("efsmadd", 0x10642AC2);
+		madd.expect(TWO, THREE, ONE, 0x40E00000L);
+		madd.expect(0x3F800800L, 0x3F800800L, 0xBF801000L, 0x33800000L); // twice rounded: 0
+		madd.expect(MAX, TWO, NMAX, MAX);
+		madd.expect(INF, TWO, NMAX, MAX);
+		madd.expect(ZERO, INF, NAN, MAX);
+		madd.expect(ZERO, 0x40A00000L, THREE, THREE);
+		madd.expect(NZERO, TWO, NZERO, NZERO);
+		madd.expect(TWO, THREE, NDEN, 0x40C00000L);
+		madd.expect(MINN, HALF, ZERO, ZERO);
+		madd.expect(0x80800000L, HALF, ZERO, ZERO);
+
+		Op nmadd = new Op("efsnmadd", 0x10642ACA);
+		nmadd.expect(TWO, THREE, ONE, 0xC0E00000L);
+		nmadd.expect(MINN, HALF, ZERO, NZERO);
+		nmadd.expect(INF, TWO, ONE, NMAX);
+
+		Op msub = new Op("efsmsub", 0x10642AC3);
+		msub.expect(TWO, THREE, ONE, 0x40A00000L);
+		msub.expect(TWO, THREE, INF, NMAX);
+
+		Op nmsub = new Op("efsnmsub", 0x10642ACB);
+		nmsub.expect(TWO, THREE, ONE, 0xC0A00000L);
+		nmsub.expect(TWO, INF, ONE, NMAX);
+
+		// Sign operations on the bits
+		Op abs = new Op("efsabs", 0x106402C4);
+		abs.unary(0xFFC00123L, 0x7FC00123L);
+		abs.unary(NZERO, ZERO);
+		Op nabs = new Op("efsnabs", 0x106402C5);
+		nabs.unary(ONE, NONE);
+		nabs.unary(NAN, NNAN);
+		Op neg = new Op("efsneg", 0x106402C6);
+		neg.unary(0x7FC00001L, 0xFFC00001L);
+		neg.unary(ZERO, NZERO);
+
+		// Compares order the bits: NaNs and infinities beyond the largest numbers, denormals as
+		// numbers, the two zeros equal
+		Op cmpgt = new Op("efscmpgt", 0x10842ACC);
+		cmpgt.binary(NAN, MAX, 1);
+		cmpgt.binary(NAN, INF, 1);
+		cmpgt.binary(ONE, TWO, 0);
+		cmpgt.binary(DEN, ZERO, 1);
+		Op cmplt = new Op("efscmplt", 0x10842ACD);
+		cmplt.binary(NNAN, NMAX, 1);
+		cmplt.binary(NNAN, NINF, 1);
+		cmplt.binary(ONE, ONE, 0);
+		cmplt.binary(DEN, MINN, 1);
+		Op cmpeq = new Op("efscmpeq", 0x10842ACE);
+		cmpeq.binary(ZERO, NZERO, 1);
+		cmpeq.binary(NAN, NAN, 1);
+		cmpeq.binary(ONE, TWO, 0);
+		Op tstgt = new Op("efststgt", 0x10842ADC);
+		tstgt.binary(INF, MAX, 1);
+		tstgt.binary(NZERO, ZERO, 0);
+		Op tstlt = new Op("efststlt", 0x10842ADD);
+		tstlt.binary(NMAX, NONE, 1);
+		tstlt.binary(TWO, ONE, 0);
+		Op tsteq = new Op("efststeq", 0x10842ADE);
+		tsteq.binary(NZERO, ZERO, 1);
+		tsteq.binary(DEN, ZERO, 0);
+
+		// Conversions saturate, read NaNs and denormals as 0 and round ties to even; the z forms
+		// round toward zero
+		Op ctsi = new Op("efsctsi", 0x10602AD5);
+		ctsi.convert(0x40200000L, 2); // 2.5
+		ctsi.convert(0x40600000L, 4); // 3.5
+		ctsi.convert(0xC0200000L, 0xFFFFFFFEL); // -2.5
+		ctsi.convert(HALF, 0);
+		ctsi.convert(0x3FC00000L, 2); // 1.5
+		ctsi.convert(0x4EFFFFFFL, 0x7FFFFF80L);
+		ctsi.convert(0x4F000000L, 0x7FFFFFFFL); // 2^31
+		ctsi.convert(0xCF000000L, 0x80000000L); // -2^31
+		ctsi.convert(0xCF800000L, 0x80000000L); // -2^32
+		ctsi.convert(NAN, 0);
+		ctsi.convert(INF, 0x7FFFFFFFL);
+		ctsi.convert(NINF, 0x80000000L);
+		ctsi.convert(NDEN, 0);
+		Op ctui = new Op("efsctui", 0x10602AD4);
+		ctui.convert(NONE, 0);
+		ctui.convert(0x4F6E6B28L, 0xEE6B2800L); // 4e9
+		ctui.convert(0x4F000000L, 0x80000000L);
+		ctui.convert(0x4F800000L, 0xFFFFFFFFL); // 2^32
+		ctui.convert(NNAN, 0);
+		ctui.convert(INF, 0xFFFFFFFFL);
+		ctui.convert(NINF, 0);
+		ctui.convert(DEN, 0);
+		Op ctuiz = new Op("efsctuiz", 0x10602AD8);
+		ctuiz.convert(0x4039999AL, 2); // 2.9
+		ctuiz.convert(0xBF000000L, 0); // -0.5
+		ctuiz.convert(INF, 0xFFFFFFFFL);
+		Op ctsiz = new Op("efsctsiz", 0x10602ADA);
+		ctsiz.convert(0xC039999AL, 0xFFFFFFFEL); // -2.9
+		ctsiz.convert(NAN, 0);
+		ctsiz.convert(NINF, 0x80000000L);
+		Op ctuf = new Op("efsctuf", 0x10602AD6);
+		ctuf.convert(HALF, 0x80000000L);
+		ctuf.convert(ONE, 0xFFFFFFFFL);
+		ctuf.convert(INF, 0xFFFFFFFFL);
+		ctuf.convert(0x2F000000L, 0); // 2^-33: a tie, to even
+		ctuf.convert(0x2FC00000L, 2); // 1.5 * 2^-32
+		ctuf.convert(NONE, 0);
+		Op ctsf = new Op("efsctsf", 0x10602AD7);
+		ctsf.convert(HALF, 0x40000000L);
+		ctsf.convert(NONE, 0x80000000L);
+		ctsf.convert(ONE, 0x7FFFFFFFL);
+		ctsf.convert(0xBF000000L, 0xC0000000L);
+		ctsf.convert(NAN, 0);
+	}
+
+	interface Binary {
+		float apply(float a, float b);
+	}
+
+	interface Ternary {
+		float apply(float a, float b, float d);
+	}
+
+	interface Comparison {
+		boolean apply(float a, float b);
+	}
+
+	/**
+	 * Random operands against Java's IEEE 754 single precision, which EFPU2 matches on numbers
+	 * in the normal range: results that overflow are the largest number instead of an infinity,
+	 * and results below the normal range are zeros, signed as the exact result for the
+	 * arithmetic, +0 for efsmadd and efsmsub and -0 for efsnmadd and efsnmsub. A result of
+	 * exactly the smallest normal number is left out, since the exact value may be below it.
+	 */
+	void efpu2AgainstJava(Random random, int count) throws Exception {
+		arithmetic(new Op("efsadd", 0x10642AC0), random, count, (a, b) -> a + b);
+		arithmetic(new Op("efssub", 0x10642AC1), random, count, (a, b) -> a - b);
+		arithmetic(new Op("efsmul", 0x10642AC8), random, count, (a, b) -> a * b);
+		arithmetic(new Op("efsdiv", 0x10642AC9), random, count, (a, b) -> a / b);
+		fused(new Op("efsmadd", 0x10642AC2), random, count, 0, (a, b, d) -> Math.fma(a, b, d));
+		fused(new Op("efsmsub", 0x10642AC3), random, count, 0, (a, b, d) -> Math.fma(a, b, -d));
+		fused(new Op("efsnmadd", 0x10642ACA), random, count, NZERO,
+			(a, b, d) -> -Math.fma(a, b, d));
+		fused(new Op("efsnmsub", 0x10642ACB), random, count, NZERO,
+			(a, b, d) -> -Math.fma(a, b, -d));
+
+		compare(new Op("efscmpgt", 0x10842ACC), random, count, (a, b) -> a > b);
+		compare(new Op("efscmplt", 0x10842ACD), random, count, (a, b) -> a < b);
+		compare(new Op("efscmpeq", 0x10842ACE), random, count, (a, b) -> a == b);
+		compare(new Op("efststgt", 0x10842ADC), random, count, (a, b) -> a > b);
+		compare(new Op("efststlt", 0x10842ADD), random, count, (a, b) -> a < b);
+		compare(new Op("efststeq", 0x10842ADE), random, count, (a, b) -> a == b);
+
+		Op abs = new Op("efsabs", 0x106402C4);
+		Op nabs = new Op("efsnabs", 0x106402C5);
+		Op neg = new Op("efsneg", 0x106402C6);
+		for (int i = 0; i < count; i++) {
+			long a = random.nextInt() & 0xFFFFFFFFL;
+			abs.unary(a, a & 0x7FFFFFFFL);
+			nabs.unary(a, a | 0x80000000L);
+			neg.unary(a, a ^ 0x80000000L);
+		}
+
+		double two31 = 0x1p31, two32 = 0x1p32;
+		convert(new Op("efsctui", 0x10602AD4), random, count, false,
+			f -> saturate(Math.rint(f), 0, two32 - 1));
+		convert(new Op("efsctsi", 0x10602AD5), random, count, false,
+			f -> saturate(Math.rint(f), -two31, two31 - 1));
+		convert(new Op("efsctuf", 0x10602AD6), random, count, true,
+			f -> saturate(Math.rint(f * two32), 0, two32 - 1));
+		convert(new Op("efsctsf", 0x10602AD7), random, count, true,
+			f -> saturate(Math.rint(f * two31), -two31, two31 - 1));
+		convert(new Op("efsctuiz", 0x10602AD8), random, count, false,
+			f -> saturate(f < 0 ? Math.ceil(f) : Math.floor(f), 0, two32 - 1));
+		convert(new Op("efsctsiz", 0x10602ADA), random, count, false,
+			f -> saturate(f < 0 ? Math.ceil(f) : Math.floor(f), -two31, two31 - 1));
+	}
+
+	/** A normal number: any sign, a biased exponent from low to high, any fraction */
+	static long normal(Random random, int low, int high) {
+		long exponent = low + random.nextInt(high - low + 1);
+		return (random.nextBoolean() ? NZERO : 0) | exponent << 23 | random.nextInt(1 << 23);
+	}
+
+	/** A number near b: b with its low bits changed, either sign */
+	static long near(Random random, long b) {
+		long n = b ^ random.nextInt(1 << (1 + random.nextInt(12)));
+		return (random.nextBoolean() ? n ^ NZERO : n) & 0xFFFFFFFFL;
+	}
+
+	static float single(long bits) {
+		return Float.intBitsToFloat((int) bits);
+	}
+
+	/**
+	 * What EFPU2 gives for operands in the normal range where IEEE 754 gives r; -1 where it may
+	 * differ. underflow is the result below the normal range, -1 for a zero of r's sign.
+	 */
+	static long expected(float r, long underflow) {
+		long bits = Float.floatToRawIntBits(r) & 0xFFFFFFFFL;
+		if (Float.isInfinite(r)) {
+			return bits & NZERO | MAX;
+		}
+		if (Math.abs(r) == Float.MIN_NORMAL) {
+			return -1;
+		}
+		if (Math.abs(r) < Float.MIN_NORMAL) {
+			return underflow < 0 ? bits & NZERO : underflow;
+		}
+		return bits;
+	}
+
+	void arithmetic(Op op, Random random, int count, Binary java) {
+		for (int i = 0; i < count; i++) {
+			long a, b;
+			switch (i % 3) {
+				case 0 -> { // anywhere in the normal range: overflow and underflow
+					a = normal(random, 1, 254);
+					b = normal(random, 1, 254);
+				}
+				case 1 -> {
+					a = normal(random, 100, 154);
+					b = normal(random, 100, 154);
+				}
+				default -> { // close: cancellation, and results near the smallest normal
+					a = normal(random, 1, 254);
+					b = near(random, a);
+				}
+			}
+			long expected = expected(java.apply(single(a), single(b)), -1);
+			if (expected >= 0) {
+				op.binary(a, b, expected);
+			}
+		}
+	}
+
+	void fused(Op op, Random random, int count, long underflow, Ternary java) {
+		for (int i = 0; i < count; i++) {
+			long a = normal(random, 60, 194);
+			long b = normal(random, 60, 194);
+			long d;
+			switch (i % 3) {
+				case 0 -> d = normal(random, 1, 254);
+				case 1 -> { // an addend of the product's size
+					long product = Float.floatToRawIntBits(single(a) * single(b)) & 0xFFFFFFFFL;
+					long exponent = product >> 23 & 0xFF;
+					d = exponent == 0 || exponent == 255 ? normal(random, 100, 154)
+							: normal(random, (int) Math.max(1, exponent - 30),
+								(int) Math.min(254, exponent + 30));
+				}
+				default -> { // near minus the product: where rounding twice goes wrong
+					long product = Float.floatToRawIntBits(single(a) * single(b)) & 0xFFFFFFFFL;
+					long exponent = product >> 23 & 0xFF;
+					d = exponent == 0 || exponent == 255 ? normal(random, 100, 154)
+							: near(random, product);
+				}
+			}
+			long expected = expected(java.apply(single(a), single(b), single(d)), underflow);
+			if (expected >= 0) {
+				op.expect(a, b, d, expected);
+			}
+		}
+	}
+
+	void compare(Op op, Random random, int count, Comparison java) {
+		for (int i = 0; i < count; i++) {
+			long a = random.nextInt() & 0xFFFFFFFFL;
+			long b = switch (i % 4) {
+				case 0 -> random.nextInt() & 0xFFFFFFFFL;
+				case 1 -> near(random, a);
+				case 2 -> a ^ (random.nextBoolean() ? NZERO : 0);
+				default -> a & NZERO | random.nextInt(0x1000); // zeros and denormals
+			};
+			if (i % 4 == 3) {
+				a = a & NZERO | random.nextInt(0x1000);
+			}
+			if (!Float.isNaN(single(a)) && !Float.isNaN(single(b))) {
+				op.binary(a, b, java.apply(single(a), single(b)) ? 1 : 0);
+			}
+		}
+	}
+
+	void convert(Op op, Random random, int count, boolean fraction,
+			DoubleUnaryOperator java) {
+		for (int i = 0; i < count; i++) {
+			long b = switch (i % 3) {
+				case 0 -> random.nextInt() & 0xFFFFFFFFL; // anything: NaNs, saturation
+				case 1 -> fraction ? normal(random, 90, 128) : normal(random, 120, 160);
+				default -> { // ties
+					double tie = (random.nextInt(2001) - 1000) + 0.5;
+					yield Float.floatToRawIntBits(
+						(float) (fraction ? tie * 0x1p-32 : tie)) & 0xFFFFFFFFL;
+				}
+			};
+			op.convert(b, (long) java.applyAsDouble(single(b)) & 0xFFFFFFFFL);
+		}
+	}
+
+	static double saturate(double x, double low, double high) {
+		return Double.isNaN(x) ? 0 : Math.max(low, Math.min(high, x));
 	}
 }

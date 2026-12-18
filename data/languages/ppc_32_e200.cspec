@@ -149,4 +149,224 @@
       </killedbycall>
     </prototype>
   </default_proto>
+  <!-- The EFPU2 instructions whose hardware results the p-code float operations cannot
+       express compute the float operation and pass its result, with the operands, to a p-code
+       operation (userop) of e200_efpu2.sinc, which the emulators run as the hardware does,
+       from the operands. For the decompiler and the analyzers each returns the float
+       operation's result unchanged, so they read the instructions as plain float p-code. -->
+  <callotherfixup targetop="floatAdd">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatSubtract">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatMultiply">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatDivide">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatMultiplyAdd">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <input name="d" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatMultiplySubtract">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <input name="d" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatNegativeMultiplyAdd">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <input name="d" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatNegativeMultiplySubtract">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <input name="d" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatAbsolute">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatNegativeAbsolute">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatNegate">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="a" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatCompareGreater">
+    <pcode>
+      <input name="plain" size="1"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="1"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatCompareLess">
+    <pcode>
+      <input name="plain" size="1"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="1"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="floatCompareEqual">
+    <pcode>
+      <input name="plain" size="1"/>
+      <input name="a" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="1"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="convertFloatToUnsignedInteger">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="convertFloatToSignedInteger">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="convertFloatToUnsignedFraction">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="convertFloatToSignedFraction">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="convertFloatToUnsignedIntegerTowardZero">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+  <callotherfixup targetop="convertFloatToSignedIntegerTowardZero">
+    <pcode>
+      <input name="plain" size="4"/>
+      <input name="b" size="4"/>
+      <output name="result" size="4"/>
+      <body><![CDATA[
+        result = plain;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
 </compiler_spec>
