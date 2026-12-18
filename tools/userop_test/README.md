@@ -21,6 +21,10 @@ in Ghidra's `PcodeEmulator` and checks what this extension's userop library,
   the edges (infinities, NaNs, denormals, overflow, underflow, ties, saturation), and random
   operands against Java's IEEE 754 single precision and `Math.fma` where the two agree.
 
+It also checks the reservation, which is plain p-code: `lwarx`, with either EH hint, sets it,
+and `stwcx.` then stores, sets CR0[EQ] and clears it; without it, `stwcx.` stores nothing and
+clears CR0[EQ].
+
 Each case first decodes its instruction words and checks the mnemonic, so a case cannot pass
 on a different instruction. Run it on a blank program with the extension installed from
 this checkout:

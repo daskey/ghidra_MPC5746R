@@ -2,7 +2,8 @@
 // and checks what this extension's userop library (mpc5746r.e200) makes them do: MSR[EE]
 // writes, interrupt returns, barriers, the MPU table, decorated storage, traps and system calls,
 // dcbz, the performance monitor registers, the half-precision conversions and the EFPU2
-// arithmetic, compares and conversions.
+// arithmetic, compares and conversions. It also checks the reservation that lwarx sets for
+// stwcx., whose semantics are plain p-code.
 //
 // Each case decodes its instruction words with the current program's language and checks the
 // mnemonic first, so a case cannot pass on a different instruction. Run it on a blank program
@@ -173,6 +174,7 @@ public class RunUseropTests extends GhidraScript {
 		halfPrecision();
 		efpu2();
 		efpu2AgainstJava(new Random(5746), 400);
+		reservation();
 
 		for (String failure : failures) {
 			println("FAIL " + failure);
@@ -181,6 +183,41 @@ public class RunUseropTests extends GhidraScript {
 		if (!failures.isEmpty()) {
 			throw new AssertionError(failures.size() + " userop checks failed");
 		}
+	}
+
+	/** lwarx reserves; stwcx. stores only with a reservation, sets CR0[EQ] to say so and clears it */
+	void reservation() throws Exception {
+		byte[] word = { 0x11, 0x22, 0x33, 0x44 };
+		// lwarx r4,0,r3 and then stwcx. r5,0,r3
+		Machine m = machine().code("lwarx", "lwarx", 0x7C801828, 0x7CA0192D)
+				.set("r3", DATA)
+				.set("r5", 0xCAFEF00DL)
+				.set("cr0", 0xC)
+				.set("xer_so", 1)
+				.set("RESERVE", 0);
+		m.write(DATA, word);
+		m.step();
+		expect("lwarx", "r4", m.get("r4"), 0x11223344L);
+		expect("lwarx", "RESERVE", m.get("RESERVE"), 1);
+		expect("lwarx", "RESERVE_ADDRESS", m.get("RESERVE_ADDRESS"), DATA);
+		m.step();
+		expect("stwcx. after lwarx", "the word", m.read(DATA, 4), 0xCAFEF00DL);
+		expect("stwcx. after lwarx", "cr0 (EQ, SO)", m.get("cr0"), 0x3);
+		expect("stwcx. after lwarx", "RESERVE", m.get("RESERVE"), 0);
+		expect("stwcx. after lwarx", "next PC", m.pc(), m.codeAddress + 8);
+		// a second stwcx. finds no reservation
+		m.code("stwcx. without a reservation", "stwcx.", 0x7CA0192D)
+				.set("r5", 0x12345678L)
+				.set("cr0", 0xF)
+				.set("xer_so", 0)
+				.step();
+		expect("stwcx. without a reservation", "the word", m.read(DATA, 4), 0xCAFEF00DL);
+		expect("stwcx. without a reservation", "cr0", m.get("cr0"), 0);
+		expect("stwcx. without a reservation", "next PC", m.pc(), m.codeAddress + 4);
+		// lwarx with the exclusive access hint reserves too
+		m.code("lwarx EH=1", "lwarx", 0x7C801829).set("r4", 0).step();
+		expect("lwarx EH=1", "r4", m.get("r4"), 0xCAFEF00DL);
+		expect("lwarx EH=1", "RESERVE", m.get("RESERVE"), 1);
 	}
 
 	void msr() throws Exception {
