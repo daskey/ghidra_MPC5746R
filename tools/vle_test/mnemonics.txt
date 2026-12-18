@@ -1,7 +1,8 @@
 # Mnemonics tested: those in the test images whose semantics are not opaque (DCR, MPU,
 # decorated storage, MSR/interrupt control and barriers are left out), the record, carry
-# and overflow forms of the integer instructions they use, and all forms of the
-# conditional branch, which the module corrects.
+# and overflow forms of the integer instructions they use, all forms of the conditional
+# branch, which the module corrects, and the other EFPU2 instructions whose results the
+# emulators compute as the hardware does.
 add
 add.
 addc
@@ -131,8 +132,13 @@ efsabs
 efsadd
 efscfsi
 efscfui
+efscmpeq
+efscmpgt
+efscmplt
+efsctsf
 efsctsi
 efsctsiz
+efsctuf
 efsctui
 efsctuiz
 efsdiv
@@ -141,7 +147,9 @@ efsmax
 efsmin
 efsmsub
 efsmul
+efsnabs
 efsneg
+efsnmadd
 efsnmsub
 efssub
 efststeq

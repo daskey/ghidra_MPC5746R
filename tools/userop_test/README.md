@@ -21,10 +21,6 @@ in Ghidra's `PcodeEmulator` and checks what this extension's userop library,
   the edges (infinities, NaNs, denormals, overflow, underflow, ties, saturation), and random
   operands against Java's IEEE 754 single precision and `Math.fma` where the two agree.
 
-The cases that need only registers and memory (all but traps and system calls, the MPU and
-the performance monitor) run a second time in the deprecated emulator behind
-`EmulatorHelper`, which `E200EmulateInstructionStateModifier` serves.
-
 Each case first decodes its instruction words and checks the mnemonic, so a case cannot pass
 on a different instruction. Run it on a blank program with the extension installed from
 this checkout:
@@ -38,6 +34,6 @@ python -c "open('blank.bin', 'wb').write(bytes(0x1000))"
 ```
 
 It prints each failed check and the number of checks, and the script fails if any check
-failed. On Ghidra built from source at 795a611 all 12,078 checks pass, 2,575 of them in the
-deprecated emulator. Without the library, the emulator stops at the first instruction,
+failed. On Ghidra built from source at 795a611 all 9,503 checks pass. Without the library,
+the emulator stops at the first instruction,
 `wrteei`, because its userop is not defined.

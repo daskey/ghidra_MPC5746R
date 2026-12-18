@@ -1,6 +1,7 @@
 """Independent model of the e200z4 VLE instructions tested by vle_tests.py.
 
-Written from the Power ISA 2.06 Book VLE and EREF 2.0 descriptions, not from the SLEIGH.
+Written from the Power ISA 2.06 Book VLE and EREF 2.0 descriptions, and for EFPU2 from the
+SPE Programming Environments Manual and EB689, not from the SLEIGH or the module's Java.
 Each handler gets the decoded operands (as Ghidra displays them) and the machine state, and
 returns the new values of the registers it writes, the bytes it stores and the next PC.
 Encodings whose result the architecture leaves undefined raise Skip.
@@ -8,6 +9,7 @@ Encodings whose result the architecture leaves undefined raise Skip.
 import math
 import re
 import struct
+from fractions import Fraction
 
 M32 = 0xFFFFFFFF
 LT, GT, EQ, SO = 8, 4, 2, 1
@@ -133,6 +135,14 @@ class Result:
 
 
 # ---- floating point -----------------------------------------------------------------------
+# The EFPU2 as the SPE Programming Environments Manual describes it (the results tables of
+# Appendix A and the CnvtFP32ToI32Sat pseudocode) and EB689 the fused multiply-adds. Values are
+# exact fractions; rounding is to nearest even, the mode after reset.
+
+SIGN = 0x80000000
+PMAX = 0x7F7FFFFF             # the largest number
+PMIN = Fraction(1, 1 << 126)  # the smallest normal number
+
 
 def f32(bits):
     return struct.unpack('>f', struct.pack('>I', bits & M32))[0]
@@ -151,18 +161,173 @@ def normal(b):
 
 
 def need_normal(*values):
-    """EFPU2 handles zero and normal numbers; denormals, infinities and NaNs are beyond the
-    IEEE p-code by design (see the README's modelling notes)."""
+    """efsmax and efsmin are IEEE p-code: denormals, infinities and NaNs are beyond them by
+    design (see the README's modelling notes)."""
     for v in values:
         if not (normal(v) or v & 0x7FFFFFFF == 0):
             raise Skip('operand not zero or normal')
 
 
-def fresult(x):
-    b = bits(x)  # round to nearest even: the exact double result rounds correctly to single
-    if not normal(b) and b & 0x7FFFFFFF:
-        raise Skip('result overflow or underflow')
-    return b
+def kind(x):
+    """'huge' (an infinity or NaN), 'tiny' (a zero or denormal) or 'norm'"""
+    e = (x >> 23) & 0xFF
+    return 'huge' if e == 0xFF else 'tiny' if e == 0 else 'norm'
+
+
+def value(x):
+    """The exact value of a normal number"""
+    v = Fraction((x & 0x7FFFFF) | 0x800000) * Fraction(2) ** (((x >> 23) & 0xFF) - 150)
+    return -v if x & SIGN else v
+
+
+def largest(sign):
+    return sign & SIGN | PMAX
+
+
+def single(v, underflow=None):
+    """A nonzero exact result as the EFPU2 delivers it: rounded to nearest even; beyond the
+    largest number, that number with the result's sign; below the smallest normal number, a
+    zero with the result's sign, or `underflow`."""
+    sign = SIGN if v < 0 else 0
+    a = abs(v)
+    if a < PMIN:
+        return sign if underflow is None else underflow
+    e = a.numerator.bit_length() - a.denominator.bit_length()
+    if Fraction(2) ** e > a:
+        e -= 1  # now 2^e <= a < 2^(e+1)
+    q = a / Fraction(2) ** (e - 23)  # the significand, in [2^23, 2^24)
+    n, rest = divmod(q.numerator, q.denominator)
+    if 2 * rest > q.denominator or (2 * rest == q.denominator and n & 1):
+        n += 1
+    if n == 1 << 24:
+        n, e = n >> 1, e + 1
+    if e + 127 > 254:
+        return largest(sign)
+    return sign | (e + 127) << 23 | (n & 0x7FFFFF)
+
+
+def efs_add(a, b):
+    """Table A-1: an infinity or NaN gives the largest number of its sign, A's first; a zero
+    or denormal counts as zero"""
+    ka, kb = kind(a), kind(b)
+    if ka == 'huge':
+        return largest(a)
+    if kb == 'huge':
+        return largest(b)
+    if ka == 'tiny' and kb == 'tiny':
+        return a & b & SIGN  # -0 only when both are negative
+    if ka == 'tiny':
+        return b
+    if kb == 'tiny':
+        return a
+    v = value(a) + value(b)
+    return single(v) if v else 0
+
+
+def efs_sub(a, b):
+    ka, kb = kind(a), kind(b)
+    if ka == 'huge':
+        return largest(a)
+    if kb == 'huge':
+        return largest(b ^ SIGN)
+    if ka == 'tiny' and kb == 'tiny':
+        return a & ~b & SIGN  # -0 only when A is negative and B positive
+    if ka == 'tiny':
+        return b ^ SIGN
+    if kb == 'tiny':
+        return a
+    v = value(a) - value(b)
+    return single(v) if v else 0
+
+
+def efs_mul(a, b):
+    sign = (a ^ b) & SIGN
+    ka, kb = kind(a), kind(b)
+    if 'tiny' in (ka, kb):
+        return sign
+    if 'huge' in (ka, kb):
+        return largest(sign)
+    return single(value(a) * value(b))
+
+
+def efs_div(a, b):
+    sign = (a ^ b) & SIGN
+    ka, kb = kind(a), kind(b)
+    if kb == 'huge':
+        return sign
+    if kb == 'tiny':
+        return largest(sign)
+    if ka == 'huge':
+        return largest(sign)
+    if ka == 'tiny':
+        return sign
+    return single(value(a) / value(b))
+
+
+def efs_fused(a, b, d, subtract, negate):
+    """EB689: a * b + d, or a * b - d, rounded once, and negated for efsnmadd and efsnmsub.
+    A zero or denormal factor makes the product a zero of its sign; otherwise an infinite or
+    NaN factor makes the result the largest number of the product's sign (EB689 says
+    negated for efsnmsub, and its efsnmadd text, which leaves the negation out, is taken to
+    mean the same). An infinite or NaN rD then gives the largest number of the addend's
+    sign. An underflow gives +0 before the negation."""
+    ka, kb, kd = kind(a), kind(b), kind(d)
+    product_sign = (a ^ b) & SIGN
+    addend = d ^ SIGN if subtract else d
+    if 'tiny' not in (ka, kb) and 'huge' in (ka, kb):
+        r = largest(product_sign)
+    elif kd == 'huge':
+        r = largest(addend)
+    else:
+        p = 0 if 'tiny' in (ka, kb) else value(a) * value(b)
+        q = 0 if kd == 'tiny' else value(addend)
+        if p + q:
+            r = single(p + q, underflow=0)
+        elif p == 0 and q == 0:
+            r = product_sign & addend & SIGN  # two zeros add as in IEEE 754
+        else:
+            r = 0  # exact cancellation
+    return r ^ SIGN if negate else r
+
+
+def efs_convert(x, signed, fraction, rounding):
+    """CnvtFP32ToI32Sat: NaNs give 0, infinities and values out of range saturate, denormals
+    and negative values converted to unsigned give 0; a fraction is the value times 2^32
+    (unsigned) or 2^31 (signed). Rounding is to nearest even, or toward zero without
+    `rounding`."""
+    sign, exp, frac = x >> 31, (x >> 23) & 0xFF, x & 0x7FFFFF
+    saturated = (0x80000000 if sign else 0x7FFFFFFF) if signed else (0 if sign else M32)
+    if exp == 0xFF:
+        return 0 if frac else saturated
+    if exp == 0 and frac:
+        return 0
+    if not signed and sign:
+        return 0
+    if exp == 0:
+        return 0
+    if fraction:
+        max_exp, shift = 126, 126 - exp + (1 if signed else 0)
+    else:
+        max_exp, shift = 158, 158 - exp
+        if signed and (exp != 158 or frac or not sign):
+            max_exp -= 1  # only -2^31 itself has the exponent of 2^31
+    if exp > max_exp:
+        return saturated
+    result = (0x800000 | frac) << 8
+    guard = sticky = 0
+    for _ in range(shift):
+        sticky |= guard
+        guard = result & 1
+        result >>= 1
+    if rounding and guard and (sticky or result & 1):
+        result += 1
+    return (-result) & M32 if signed and sign else result
+
+
+def efs_order(x):
+    """Compares treat NaNs, infinities and denormals as normal numbers, and +0 as -0"""
+    m = x & 0x7FFFFFFF
+    return -m if x & SIGN else m
 
 
 # ---- instruction semantics ----------------------------------------------------------------
@@ -497,28 +662,17 @@ def execute(mnemonic, operands, st, length):
 
     # -- EFPU2 --
     if mnemonic.startswith('efs'):
-        rd = crf(ops[0]) if mnemonic.startswith('efstst') else reg(ops[0])
+        compares = base.startswith(('efscmp', 'efstst'))
+        rd = crf(ops[0]) if compares else reg(ops[0])
         a = g[reg(ops[1])]
         b = g[reg(ops[2])] if len(ops) > 2 else None
-        if base in ('efsabs', 'efsneg'):
-            if (a >> 23) & 0xFF == 0xFF and a & 0x7FFFFF:
-                raise Skip('NaN: the p-code float operations do not keep the payload')
-            setg(rd, a & 0x7FFFFFFF if base == 'efsabs' else a ^ 0x80000000)
+        if base in ('efsabs', 'efsnabs', 'efsneg'):
+            setg(rd, {'efsabs': a & ~SIGN, 'efsnabs': a | SIGN, 'efsneg': a ^ SIGN}[base])
         elif base in ('efsadd', 'efssub', 'efsmul', 'efsdiv'):
-            need_normal(a, b)
-            x, y = f32(a), f32(b)
-            if base == 'efsdiv' and y == 0:
-                raise Skip('divide by zero')
-            v = {'efsadd': x + y, 'efssub': x - y, 'efsmul': x * y,
-                 'efsdiv': x / y if y else 0}[base]
-            setg(rd, fresult(v))
-        elif base in ('efsmadd', 'efsmsub', 'efsnmsub'):
-            c = g[rd]
-            need_normal(a, b, c)
-            # the p-code rounds the product and then the sum (README: rounds twice)
-            p = f32(fresult(f32(a) * f32(b)))
-            v = {'efsmadd': p + f32(c), 'efsmsub': p - f32(c), 'efsnmsub': -(p - f32(c))}[base]
-            setg(rd, fresult(v))
+            op = {'efsadd': efs_add, 'efssub': efs_sub, 'efsmul': efs_mul, 'efsdiv': efs_div}[base]
+            setg(rd, op(a, b))
+        elif base in ('efsmadd', 'efsmsub', 'efsnmadd', 'efsnmsub'):
+            setg(rd, efs_fused(a, b, g[rd], base.endswith('sub'), base.startswith('efsn')))
         elif base in ('efsmax', 'efsmin'):
             need_normal(a, b)
             x, y = f32(a), f32(b)
@@ -528,33 +682,11 @@ def execute(mnemonic, operands, st, length):
         elif base in ('efscfsi', 'efscfui'):
             v = s32(a) if base == 'efscfsi' else a
             setg(rd, bits(float(v)))
-        elif base == 'efsctsi':
-            need_normal(a)
-            x = f32(a)
-            if x - math.floor(x) == 0.5:
-                raise Skip('halfway: the p-code rounds up, not to even (README)')
-            v = round(x)  # round half to even
-            if not -2**31 <= v < 2**31:
-                raise Skip('out of range: not saturated (README)')
-            setg(rd, v)
-        elif base in ('efsctsiz', 'efsctuiz', 'efsctui'):
-            need_normal(a)
-            x = f32(a)
-            if base == 'efsctsiz':
-                if not -2**31 <= math.trunc(x) < 2**31:
-                    raise Skip('out of range: not saturated (README)')
-                setg(rd, math.trunc(x))
-            else:
-                if base == 'efsctui' and x - math.floor(x) == 0.5:
-                    raise Skip('halfway: the p-code rounds up, not to even (README)')
-                v = math.trunc(x) if base == 'efsctuiz' else round(x)  # round half to even
-                if not 0 <= v <= M32:
-                    raise Skip('out of range: not saturated (README)')
-                setg(rd, v)
-        elif base.startswith('efstst'):
-            need_normal(a, b)
-            x, y = f32(a), f32(b)
-            hit = {'efststeq': x == y, 'efststgt': x > y, 'efststlt': x < y}[base]
+        elif re.fullmatch(r'efsct[su][if]z?', base):
+            setg(rd, efs_convert(a, base[5] == 's', base[6] == 'f', not base.endswith('z')))
+        elif compares:
+            x, y = efs_order(a), efs_order(b)
+            hit = {'gt': x > y, 'lt': x < y, 'eq': x == y}[base[-2:]]
             r.cr[rd] = ('gt-only', GT if hit else 0)
         else:
             raise KeyError(mnemonic)

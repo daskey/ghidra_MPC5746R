@@ -62,8 +62,7 @@ separate files:
   the instruction, and then lets the instruction it decoded just before, often one elsewhere
   in the function, fall through into it.
 - `E200PcodeUseropLibraryFactory.java`: what the p-code operations of system and EFPU2
-  instructions do in Ghidra's p-code emulators, and `E200EmulateInstructionStateModifier.java`
-  the same for the deprecated emulator behind `EmulatorHelper` (see [Emulation](#emulation)).
+  instructions do in Ghidra's p-code emulators (see [Emulation](#emulation)).
 - `Efpu2.java`: the EFPU2's single-precision arithmetic, compares and conversions.
 - `data/patterns/e200_VLE_patterns.xml`: VLE function start patterns (the prologues
   `se_mflr r0; se_stw r0,4(r1)`, `e_stwu r1,-X(r1)`, ... after returns, branches, padding
@@ -495,12 +494,13 @@ the Ghidra release whose PowerPC files are included.
   objdump 2.42 (`-M e200z4,lsp`) and NXP's binutils 2.28 (`-M e200z4`). All e200z4
   instructions decode; the differences are below.
 - **LSP semantics:** 156,000 randomized single-instruction tests in Ghidra's p-code
-  emulator against an independent Python model of the manual's pseudo-RTL; all pass. See
-  `tools/lsp_test`.
-- **VLE semantics:** 130,000 randomized single-instruction tests of 283 integer, CR,
+  emulator (`PcodeEmulator`) against an independent Python model of the manual's
+  pseudo-RTL; all pass. See `tools/lsp_test`.
+- **VLE semantics:** 133,500 randomized single-instruction tests of 290 integer, CR,
   branch, load/store and EFPU2 instructions, all those the test images use except the
-  opaque ones, against an independent Python model of the Power ISA; all pass (5,688 failed
-  with Ghidra's semantics). See `tools/vle_test`.
+  opaque ones, in `PcodeEmulator` against an independent Python model of the Power ISA and,
+  for the EFPU2, of the SPE Programming Environments Manual and EB689; all pass (Ghidra's
+  semantics failed 5,688 of an earlier 130,188). See `tools/vle_test`.
 - **Register usage:** the parameters of the 3,336 functions of an AUTOSAR build with DWARF,
   compared with the ELF's DWARF locations at the function's
   entry: of the 3,403 parameters DWARF places in a register, the analysis has 3,216 in the
@@ -592,15 +592,9 @@ With it:
   with the next instruction and the destination register unchanged. The emulator does not
   take interrupts: SRR0, SRR1 and the MSR are left as they were.
 
-The deprecated emulator behind `EmulatorHelper` does not use userop libraries. For it the
-processor specification names `E200EmulateInstructionStateModifier.java`, which does the
-same for the operations that need only registers and memory: MSR[EE] writes, interrupt
-returns, barriers and cache instructions, `dcbz`, decorated storage, the half-precision
-conversions and the EFPU2 operations. The MPU, the performance monitor registers, the
-instruction cache locks, system calls, traps and the instructions the e200z4 does not
-implement still stop it. Ghidra marks that emulator for removal; against a Ghidra that no
-longer has it, the extension builds without this class. `tools/userop_test/` checks both
-emulators.
+The extension does not serve the older emulator behind `EmulatorHelper`, which Ghidra marks
+for removal: it reads no userop library, so it stops at the first of these operations.
+`tools/userop_test/` checks the library in `PcodeEmulator`.
 
 ## Maintenance
 

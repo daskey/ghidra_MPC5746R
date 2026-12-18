@@ -2,9 +2,7 @@
 // and checks what this extension's userop library (mpc5746r.e200) makes them do: MSR[EE]
 // writes, interrupt returns, barriers, the MPU table, decorated storage, traps and system calls,
 // dcbz, the performance monitor registers, the half-precision conversions and the EFPU2
-// arithmetic, compares and conversions. The cases that need only registers and memory run in
-// the deprecated emulator behind EmulatorHelper as well, which this extension's
-// E200EmulateInstructionStateModifier serves.
+// arithmetic, compares and conversions.
 //
 // Each case decodes its instruction words with the current program's language and checks the
 // mnemonic first, so a case cannot pass on a different instruction. Run it on a blank program
@@ -15,7 +13,6 @@ import java.math.BigInteger;
 import java.util.*;
 import java.util.function.*;
 
-import ghidra.app.emulator.EmulatorHelper;
 import ghidra.app.plugin.processors.sleigh.SleighLanguage;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.PseudoDisassembler;
@@ -35,12 +32,13 @@ public class RunUseropTests extends GhidraScript {
 	private AddressSpace ram;
 	private int checks;
 	private final List<String> failures = new ArrayList<>();
-	/** Whether the cases run in the deprecated emulator rather than the PcodeEmulator */
-	private boolean legacy;
 
-	/** One emulator with one thread, the code at CODE */
-	abstract class Machine {
-		/** Stopped on a software interrupt (emu_swi), or with an error in the deprecated one */
+	/** The p-code emulator with one thread, the code at CODE */
+	class Machine {
+		final PcodeEmulator emulator = new PcodeEmulator(language);
+		final PcodeThread<byte[]> thread = emulator.newThread();
+		final BytesPcodeArithmetic arithmetic = BytesPcodeArithmetic.forLanguage(language);
+		/** Stopped on a software interrupt (emu_swi) */
 		boolean interrupted;
 		int programs;
 		long codeAddress;
@@ -60,54 +58,29 @@ public class RunUseropTests extends GhidraScript {
 			return again();
 		}
 
-		/** The PC back on the last program */
-		abstract Machine again();
-
-		abstract Machine set(String register, long value);
-
-		abstract long get(String register);
-
-		abstract void write(long address, byte[] bytes);
-
-		abstract long read(long address, int size);
-
-		abstract Machine step();
-
-		abstract long pc();
-	}
-
-	class Emulated extends Machine {
-		final PcodeEmulator emulator = new PcodeEmulator(language);
-		final PcodeThread<byte[]> thread = emulator.newThread();
-		final BytesPcodeArithmetic arithmetic = BytesPcodeArithmetic.forLanguage(language);
-
-		@Override
+		/** The PC back on the last program, in VLE mode */
 		Machine again() {
 			thread.overrideCounter(ram.getAddress(codeAddress));
 			thread.overrideContextWithDefault();
 			return this;
 		}
 
-		@Override
 		Machine set(String register, long value) {
 			Register r = register(register);
 			thread.getState().setVar(r, arithmetic.fromConst(value, r.getMinimumByteSize()));
 			return this;
 		}
 
-		@Override
 		long get(String register) {
 			Register r = register(register);
 			byte[] value = thread.getState().getVar(r, PcodeExecutorStatePiece.Reason.INSPECT);
 			return arithmetic.toLong(value, PcodeArithmetic.Purpose.INSPECT);
 		}
 
-		@Override
 		void write(long address, byte[] bytes) {
 			emulator.getSharedState().setVar(ram, address, bytes.length, true, bytes);
 		}
 
-		@Override
 		long read(long address, int size) {
 			byte[] bytes = emulator.getSharedState()
 					.getVar(ram, address, size, true, PcodeExecutorStatePiece.Reason.INSPECT);
@@ -115,7 +88,6 @@ public class RunUseropTests extends GhidraScript {
 		}
 
 		/** Step one instruction; interrupted if it stopped on a software interrupt (emu_swi) */
-		@Override
 		Machine step() {
 			try {
 				thread.stepInstruction();
@@ -127,68 +99,13 @@ public class RunUseropTests extends GhidraScript {
 			return this;
 		}
 
-		@Override
 		long pc() {
 			return thread.getCounter().getOffset();
 		}
 	}
 
-	/** The deprecated emulator, which reads the processor's emulateInstructionStateModifierClass */
-	@SuppressWarnings("removal")
-	class Legacy extends Machine {
-		final EmulatorHelper helper = new EmulatorHelper(currentProgram);
-
-		@Override
-		Machine again() {
-			helper.writeRegister(helper.getPCRegister(), BigInteger.valueOf(codeAddress));
-			return this;
-		}
-
-		@Override
-		Machine set(String register, long value) {
-			helper.writeRegister(register(register), BigInteger.valueOf(value));
-			return this;
-		}
-
-		@Override
-		long get(String register) {
-			return helper.readRegister(register(register)).longValue();
-		}
-
-		@Override
-		void write(long address, byte[] bytes) {
-			helper.writeMemory(ram.getAddress(address), bytes);
-		}
-
-		@Override
-		long read(long address, int size) {
-			return new BigInteger(1, helper.readMemory(ram.getAddress(address), size)).longValue();
-		}
-
-		/** Step one instruction; interrupted if the emulator stopped with an error */
-		@Override
-		Machine step() {
-			try {
-				interrupted = !helper.step(monitor);
-			}
-			catch (Exception e) {
-				interrupted = true;
-			}
-			if (interrupted) {
-				failures.add("deprecated emulator at 0x" + Long.toHexString(codeAddress) + ": " +
-					helper.getLastError());
-			}
-			return this;
-		}
-
-		@Override
-		long pc() {
-			return helper.readRegister(helper.getPCRegister()).longValue();
-		}
-	}
-
 	Machine machine() {
-		return legacy ? new Legacy() : new Emulated();
+		return new Machine();
 	}
 
 	Register register(String name) {
@@ -256,19 +173,6 @@ public class RunUseropTests extends GhidraScript {
 		halfPrecision();
 		efpu2();
 		efpu2AgainstJava(new Random(5746), 400);
-
-		// The deprecated emulator: the cases that need only registers and memory
-		int before = checks;
-		legacy = true;
-		msr();
-		interruptReturns();
-		barriers();
-		decoratedStorage();
-		cache();
-		halfPrecision();
-		efpu2();
-		efpu2AgainstJava(new Random(5746), 100);
-		println("%d of the checks in the deprecated emulator".formatted(checks - before));
 
 		for (String failure : failures) {
 			println("FAIL " + failure);

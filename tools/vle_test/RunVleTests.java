@@ -1,29 +1,42 @@
-// Runs VLE instructions with random register states in the p-code emulator for
-// tools/vle_test/vle_tests.py, which checks the results against an independent model.
+// Runs VLE instructions with random register states in Ghidra's p-code emulator (PcodeEmulator,
+// with the module's userop library) for tools/vle_test/vle_tests.py, which checks the results
+// against an independent model.
 //
 // Encodings are random 16- and 32-bit words that Ghidra decodes as one of the mnemonics in
 // the list (the decoding itself is checked against GNU objdump, see the module README). Each is run
-// once per state from a fresh set of registers. Reads of memory outside the test code return
-// a pattern that the model reproduces; stores are recorded and then undone.
+// once per state from a fresh set of registers. Memory holds the test image (zeros, with the
+// encodings 8 bytes apart from the start of the program) and, outside it, a pattern that the model
+// reproduces; stores are recorded and then undone.
 //
 // Args: <mnemonics.txt> <results.tsv> <seed> <encodings per mnemonic> <states per encoding>
 //       <random words to try>
 //@category Test
 import java.io.*;
-import java.math.BigInteger;
 import java.nio.file.*;
 import java.util.*;
 
-import ghidra.app.emulator.EmulatorHelper;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.PseudoDisassembler;
 import ghidra.app.util.PseudoInstruction;
-import ghidra.pcode.memstate.MemoryFaultHandler;
-import ghidra.program.model.address.Address;
+import ghidra.pcode.emu.PcodeEmulationCallbacks;
+import ghidra.pcode.emu.PcodeEmulator;
+import ghidra.pcode.emu.PcodeThread;
+import ghidra.pcode.exec.PcodeArithmetic;
+import ghidra.pcode.exec.PcodeArithmetic.Purpose;
+import ghidra.pcode.exec.PcodeExecutorStatePiece;
+import ghidra.pcode.exec.PcodeExecutorStatePiece.Reason;
+import ghidra.pcode.exec.PcodeStateCallbacks;
+import ghidra.program.model.address.*;
+import ghidra.program.model.lang.Register;
 
 public class RunVleTests extends GhidraScript {
 
 	static final String[] STATE = stateNames();
+
+	private AddressSpace ram;
+	private long imageBase;
+	/** The test image: what memory holds at the program's addresses before any store */
+	private byte[] image;
 
 	static String[] stateNames() {
 		List<String> names = new ArrayList<>();
@@ -37,10 +50,109 @@ public class RunVleTests extends GhidraScript {
 		return names.toArray(new String[0]);
 	}
 
-	/** Contents of memory the test code does not occupy; vle_model.pattern must agree. */
+	/** Contents of memory outside the test image; vle_model.pattern must agree. */
 	static byte pattern(long address) {
 		int h = (int) address * 0x9E3779B1;
 		return (byte) (h >>> 24);
+	}
+
+	/** What memory holds before any store: the test image, and the pattern outside it */
+	byte memory(long address) {
+		long offset = (address & 0xffffffffL) - imageBase;
+		return offset >= 0 && offset < image.length ? image[(int) offset] : pattern(address);
+	}
+
+	/**
+	 * The p-code emulator with one thread. Memory it has not been given reads as {@link #memory},
+	 * and the bytes each run stores are recorded.
+	 */
+	class Machine {
+		final SortedSet<Long> stored = new TreeSet<>();
+		final PcodeEmulator emulator =
+			new PcodeEmulator(currentProgram.getLanguage(), new PcodeEmulationCallbacks<byte[]>() {
+				@Override
+				public <A, U> AddressSetView readUninitialized(PcodeThread<byte[]> thread,
+						PcodeExecutorStatePiece<A, U> piece, AddressSetView set, Reason reason) {
+					PcodeExecutorStatePiece<A, byte[]> bytes =
+						PcodeStateCallbacks.checkValueDomain(piece, byte[].class);
+					if (bytes == null || set.isEmpty() ||
+						!set.getMinAddress().getAddressSpace().equals(ram)) {
+						return set; // registers start at zero
+					}
+					for (AddressRange range : set) {
+						long start = range.getMinAddress().getOffset();
+						byte[] data = new byte[(int) range.getLength()];
+						for (int i = 0; i < data.length; i++) {
+							data[i] = memory(start + i);
+						}
+						bytes.setVarInternal(ram, start, data.length, data);
+					}
+					return new AddressSet();
+				}
+
+				@Override
+				public <A, U> void dataWritten(PcodeThread<byte[]> thread,
+						PcodeExecutorStatePiece<A, U> piece, Address address, int length,
+						U value) {
+					if (address.getAddressSpace().equals(ram)) {
+						for (int i = 0; i < length; i++) {
+							stored.add((address.getOffset() + i) & 0xffffffffL);
+						}
+					}
+				}
+			});
+		final PcodeThread<byte[]> thread = emulator.newThread();
+		final PcodeArithmetic<byte[]> arithmetic = emulator.getArithmetic();
+
+		void set(String name, long value) {
+			Register r = register(name);
+			thread.getState().setVar(r, arithmetic.fromConst(value, r.getMinimumByteSize()));
+		}
+
+		long get(String name) {
+			byte[] value = thread.getState().getVar(register(name), Reason.INSPECT);
+			return arithmetic.toLong(value, Purpose.INSPECT);
+		}
+
+		/** Run the instruction at the address in VLE mode; null if it completed, else why not */
+		String step(long address) {
+			stored.clear();
+			thread.overrideCounter(ram.getAddress(address));
+			thread.overrideContextWithDefault();
+			try {
+				thread.stepInstruction();
+				return null;
+			}
+			catch (Exception e) {
+				return e.getMessage() == null ? e.toString() : e.getMessage();
+			}
+		}
+
+		long pc() {
+			return thread.getCounter().getOffset();
+		}
+
+		/** The bytes the last run stored, in address order; memory is then as it was */
+		SortedMap<Long, Integer> takeStores() {
+			SortedMap<Long, Integer> values = new TreeMap<>();
+			for (long a : stored) {
+				byte[] b = emulator.getSharedState().getVar(ram, a, 1, true, Reason.INSPECT);
+				values.put(a, b[0] & 0xff);
+			}
+			for (long a : values.keySet()) {
+				emulator.getSharedState().setVar(ram, a, 1, true, new byte[] { memory(a) });
+			}
+			stored.clear();
+			return values;
+		}
+	}
+
+	Register register(String name) {
+		Register r = currentProgram.getLanguage().getRegister(name);
+		if (r == null) {
+			throw new IllegalArgumentException("No register " + name);
+		}
+		return r;
 	}
 
 	@Override
@@ -56,6 +168,7 @@ public class RunVleTests extends GhidraScript {
 		int perMnemonic = Integer.parseInt(args[3]);
 		int states = Integer.parseInt(args[4]);
 		long attempts = Long.parseLong(args[5]);
+		ram = currentProgram.getAddressFactory().getDefaultAddressSpace();
 
 		// Collect encodings: decode random words at an aligned address.
 		Address codeBase = currentProgram.getMinAddress();
@@ -116,7 +229,12 @@ public class RunVleTests extends GhidraScript {
 		if (all.size() * 8L > size) {
 			throw new IllegalArgumentException("Test image too small for " + all.size() + " encodings");
 		}
-		EmulatorHelper emu = newEmulator();
+		imageBase = codeBase.getOffset();
+		image = new byte[(int) size];
+		for (int n = 0; n < all.size(); n++) {
+			System.arraycopy(all.get(n), 0, image, 8 * n, all.get(n).length);
+		}
+		Machine machine = new Machine();
 		PseudoDisassembler check = new PseudoDisassembler(currentProgram);
 		int id = 0;
 		try (BufferedWriter out = new BufferedWriter(new FileWriter(args[1]), 1 << 20)) {
@@ -125,7 +243,6 @@ public class RunVleTests extends GhidraScript {
 				"\tout_pc\tmemory\n");
 			for (int n = 0; n < all.size(); n++) {
 				Address address = codeBase.add(8L * n);
-				emu.writeMemory(address, all.get(n));
 				PseudoInstruction instruction = check.disassemble(address, Arrays.copyOf(all.get(n), 4));
 				StringBuilder operands = new StringBuilder();
 				for (int i = 0; i < instruction.getNumOperands(); i++) {
@@ -139,19 +256,10 @@ public class RunVleTests extends GhidraScript {
 					monitor.checkCancelled();
 					long[] initial = randomState(rng, mnemonic);
 					for (int i = 0; i < STATE.length; i++) {
-						emu.writeRegister(STATE[i], BigInteger.valueOf(initial[i]));
+						machine.set(STATE[i], initial[i]);
 					}
-					emu.writeRegister(emu.getPCRegister(), BigInteger.valueOf(address.getOffset()));
-					emu.enableMemoryWriteTracking(true);
-					String status = "ok";
-					try {
-						if (!emu.step(monitor)) {
-							status = "fault:" + emu.getLastError();
-						}
-					}
-					catch (Exception e) {
-						status = "exception:" + e.getMessage();
-					}
+					String fault = machine.step(address.getOffset());
+					String status = fault == null ? "ok" : "fault:" + fault;
 					StringBuilder line = new StringBuilder();
 					line.append(id++).append('\t').append(address).append('\t')
 							.append(HexFormat.of().formatHex(all.get(n))).append('\t')
@@ -161,58 +269,36 @@ public class RunVleTests extends GhidraScript {
 						line.append('\t').append(Long.toHexString(v));
 					}
 					for (String r : STATE) {
-						line.append('\t').append(emu.readRegister(r).toString(16));
+						line.append('\t').append(Long.toHexString(machine.get(r)));
 					}
-					line.append('\t').append(emu.readRegister(emu.getPCRegister()).toString(16));
+					line.append('\t').append(Long.toHexString(machine.pc()));
 					StringBuilder memory = new StringBuilder();
-					for (var range : emu.getTrackedMemoryWriteSet()) {
-						if (!range.getMinAddress().isMemoryAddress()) {
-							continue; // p-code temporaries
+					machine.takeStores().forEach((a, v) -> {
+						if (memory.length() > 0) {
+							memory.append(',');
 						}
-						for (long o = range.getMinAddress().getOffset(); o <= range.getMaxAddress().getOffset(); o++) {
-							Address a = range.getMinAddress().getNewAddress(o);
-							if (memory.length() > 0) {
-								memory.append(',');
-							}
-							memory.append(Long.toHexString(a.getOffset())).append('=')
-									.append(String.format("%02x", emu.readMemoryByte(a)));
-							emu.writeMemory(a, new byte[] { pattern(a.getOffset()) });
-						}
-					}
-					emu.enableMemoryWriteTracking(false);
+						memory.append(Long.toHexString(a)).append('=').append(String.format("%02x", v));
+					});
 					line.append('\t').append(memory.length() > 0 ? memory : "-");
 					out.write(line.append('\n').toString());
-					if (!status.equals("ok")) {
-						// a fault stops the emulator for good; start over for the next state
-						emu.dispose();
-						emu = newEmulator();
-						emu.writeMemory(address, all.get(n));
+					if (fault != null) {
+						// a fault leaves the thread inside the instruction; start over for the next state
+						machine = new Machine();
 					}
 				}
 			}
 		}
-		emu.dispose();
 		println("Ran " + id + " tests of " + all.size() + " encodings");
 	}
 
-	private EmulatorHelper newEmulator() {
-		EmulatorHelper emu = new EmulatorHelper(currentProgram);
-		emu.setMemoryFaultHandler(new MemoryFaultHandler() {
-			@Override
-			public boolean uninitializedRead(Address address, int length, byte[] buf, int offset) {
-				for (int i = 0; i < length; i++) {
-					buf[offset + i] = pattern(address.getOffset() + i);
-				}
-				return true;
-			}
-
-			@Override
-			public boolean unknownAddress(Address address, boolean write) {
-				return false;
-			}
-		});
-		return emu;
-	}
+	/** Single-precision encodings at the edges of the EFPU2's rules */
+	private static final long[] FLOAT_EDGE = { 0x00000000L, 0x80000000L, // zeros
+		0x00000001L, 0x007fffffL, 0x80400000L, // denormals
+		0x7f800000L, 0xff800000L, 0x7fc00000L, 0xffffffffL, 0x7f800001L, // infinities, NaNs
+		0x7f7fffffL, 0xff7fffffL, 0x7f000000L, 0x00800000L, 0x80800000L, 0x00800001L, // extremes
+		0x3f800000L, 0xbf800000L, 0x3f000000L, 0xbf000000L, 0x3f7fffffL, 0xbf7fffffL, // +-1, +-0.5
+		0x3fc00000L, 0xc0200000L, 0x40600000L, 0x4afffffeL, 0x4affffffL, // halfway between integers
+		0x4f000000L, 0xcf000000L, 0x4effffffL, 0xcf000001L, 0x4f800000L, 0x4f7fffffL }; // 2^31, 2^32
 
 	private static final long[] EDGE = { 0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x10000,
 		0x7fffffffL, 0x80000000L, 0x80000001L, 0xfffffffeL, 0xffffffffL, 0x1f, 0x20, 0x21 };
@@ -224,10 +310,20 @@ public class RunVleTests extends GhidraScript {
 		for (int i = 0; i < 32; i++) {
 			double k = rng.nextDouble();
 			if (floats) {
-				// normal single-precision values of varied magnitude and sign
-				float f = (float) ((rng.nextDouble() * 2 - 1) * Math.pow(10, rng.nextInt(13) - 6));
-				s[i] = k < 0.1 ? EDGE[rng.nextInt(EDGE.length)] & 0x7fffffffL
-						: Float.floatToRawIntBits(f) & 0xffffffffL;
+				if (k < 0.1) {
+					s[i] = EDGE[rng.nextInt(EDGE.length)]; // for the conversions from integers
+				}
+				else if (k < 0.3) {
+					s[i] = FLOAT_EDGE[rng.nextInt(FLOAT_EDGE.length)];
+				}
+				else if (k < 0.45) {
+					s[i] = rng.nextInt() & 0xffffffffL; // any exponent: overflow and underflow
+				}
+				else {
+					// normal single-precision values of varied magnitude and sign
+					float f = (float) ((rng.nextDouble() * 2 - 1) * Math.pow(10, rng.nextInt(13) - 6));
+					s[i] = Float.floatToRawIntBits(f) & 0xffffffffL;
+				}
 			}
 			else if (k < 0.3) {
 				s[i] = EDGE[rng.nextInt(EDGE.length)];
