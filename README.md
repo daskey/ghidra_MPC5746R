@@ -483,6 +483,11 @@ the analyzer, whose Java code the Gradle build compiles. Ghidra compiles the SLE
 specification the first time the language is used. `version` in `extension.properties` is
 the Ghidra release whose PowerPC files are included.
 
+A program saved with an earlier version of the language (`version` in `ppc_32_e200.ldefs`)
+is upgraded when it opens: Ghidra asks first, and analyzeHeadless upgrades it without
+asking (and saves it unless `-readOnly` is given). The upgrade decodes every instruction
+again with the current SLEIGH files.
+
 ## Usage
 
 - Raw flash images: import with the **Raw Binary** loader, choose `PowerPC:BE:32:VLE-e200`
@@ -646,10 +651,21 @@ in all three tests.
 | `tools/vle_test/` | Emulator tests of the VLE integer, branch, load/store and EFPU2 semantics |
 | `tools/userop_test/` | Emulator tests of the userop library (system and EFPU2 instructions) and the reservation |
 | `tools/jit_check/` | Checks of Ghidra's JIT emulator against its interpreter, and a patch to Ghidra for the faults they show |
+| `tools/prototype_check/` | Count a saved program's instructions whose stored decoding a SLEIGH change leaves stale |
 
 The tools are not part of the extension zip. `E200ConstantPropagation.java` is derived from
 Ghidra's `PowerPCAddressAnalyzer.java`; when syncing, check that file for changes worth
 carrying over.
+
+Raise the minor version in `ppc_32_e200.ldefs` with any change to the SLEIGH files that can
+make an instruction take a different constructor, such as a new constructor more specific
+than one already there. A saved program keeps one prototype for each combination of
+constructors its instructions take and rebuilds it, when it opens, from the bytes of the
+first instruction that had it, so the rest of that group follow whichever constructor the
+first one now takes. Ghidra decodes each instruction again only when the version differs
+from the one the program was saved with. Version 1.9 is for the constructors of `mtmsr`,
+the moves to and from XER and the string instructions (`tools/prototype_check/` shows what
+1.8 left stale).
 
 ## Sources
 

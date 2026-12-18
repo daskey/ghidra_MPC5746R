@@ -6,7 +6,7 @@
             endian="big"
             size="32"
             variant="e200"
-            version="1.8"
+            version="1.9"
             slafile="ppc_32_e200.sla"
             processorspec="ppc_32_e200.pspec"
             manualindexfile="../manuals/PowerISA.idx"
