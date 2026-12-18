@@ -456,16 +456,18 @@ decompiled, per image:
 | Functions with decompiler warnings | 94 | 91-97 |
 | Functions with `undefined` in their signature | 31 | 31 |
 | Functions with `extraout_` variables | 32 | 31-32 |
-| `undefinedN` in the C | 1,320 | 1,314-1,325 |
-| `DAT_` references in the C | 445 | 436-455 |
-| Pointer casts in the C | 4,312 | 4,112-4,448 |
-| Calls through `(code *)` casts | 31 | 31 |
-| Analysis time (2 CPUs) | 289 s | 270 s-309 s |
+| `undefinedN` in the C | 1,321 | 1,315-1,326 |
+| `DAT_` references in the C | 457 | 448-467 |
+| Pointer casts in the C | 4,319 | 4,119-4,455 |
+| Calls through `(code *)` casts | 30 | 30 |
+| Analysis time (2 CPUs) | 186 s | 172 s-201 s |
 
 Most decompiler warnings are about infinite loops (halt loops) and unreachable blocks the
 decompiler removes; the `extraout_` and `undefined` signatures are in hand-written
-startup and core self-test code. The data types step takes most of the analysis time,
-Decompiler Parameter ID about a fifth.
+startup and core self-test code. The steps scheduled after Decompiler Parameter ID
+(peripherals, functions and data types) take about three fifths of the analysis time,
+Decompiler Parameter ID about a sixth. Measured with Ghidra 12.3 DEV built from source
+(master at 795a611).
 
 ## Installation
 
