@@ -555,6 +555,18 @@ the Ghidra release whose PowerPC files are included.
   decorated storage, traps and system calls) are named p-code operations, which the
   decompiler shows as calls. What they do in Ghidra's p-code emulators is in
   [Emulation](#emulation).
+- `mtspr XER` sets SO, OV and CA from bits 32-34 of rS, and `mfspr XER` puts them in rD
+  with the rest of XER as last written. Ghidra keeps the three flags in registers of their
+  own, which the arithmetic reads and writes, and its constructors moved XER without them:
+  restoring XER restored no flags, and reading it after an overflow found SO and OV clear.
+- `mtmsr` puts rS in the whole MSR, as EREF defines it. Ghidra's follows the Power ISA's
+  server category: it keeps the old EE, ME, IS and DS and ORs the new EE, IS and DS into
+  them, so it could set EE but never clear it, and never changed ME.
+- The string instructions (`lswi`, `lswx`, `stswi`, `stswx`), which EIS leaves out, are
+  named p-code operations with no result: they load and store nothing. Ghidra gives `lswi`
+  and `stswi` as loads and stores (its `stswi` stores the whole of the last register, not
+  only the bytes of the string), and `lswx` and `stswx` as operations whose result is
+  written to rD or stored at rA + rB.
 - `se_bctr` and `se_bctrl` do not clear bit 0 of CTR.
 
 ## Emulation
@@ -595,12 +607,16 @@ With it:
   the largest numbers, with +0 equal to -0. Rounding is to nearest even, as after reset;
   SPEFSCR is neither read nor written.
 - A system call, `se_illegal`, `wait`, a trap whose condition holds, and the instructions
-  the e200z4 does not implement (TLB instructions, since the core has an MPU, and `lswx`
-  and `stswx`) stop the emulator with a software interrupt (`emu_swi`). In `PcodeEmulator`,
-  resuming continues with the next instruction and the destination register unchanged. The
-  JIT emulator stops with the counter on the instruction, so resuming runs it again: set the
-  counter past it to go on. The emulators do not take interrupts: SRR0, SRR1 and the MSR are
-  left as they were.
+  the e200z4 does not implement (TLB instructions, since the core has an MPU, and the string
+  instructions) stop the emulator with a software interrupt (`emu_swi`) where the core takes
+  an interrupt, with no register or memory changed. The emulators do not take the interrupt:
+  SRR0, SRR1, ESR and the MSR are left as they were, and execution does not go on at the
+  handler (IVPR | IVORn). A userop cannot move the counter in Ghidra's emulators, since its
+  body runs in a frame of its own, and a branch in the SLEIGH would show the decompiler an
+  indirect jump at each of these instructions. In `PcodeEmulator`, resuming continues with
+  the next instruction, which the core never does. The JIT emulator stops with the counter on
+  the instruction, so resuming runs it again: set the counter past it, or to the handler, to
+  go on.
 
 The extension does not serve the older emulator behind `EmulatorHelper`, which Ghidra marks
 for removal: it reads no userop library, so it stops at the first of these operations.
@@ -610,7 +626,7 @@ for removal: it reads no userop library, so it stops at the first of these opera
 
 Ghidra's `JitPcodeEmulator` translates p-code into JVM bytecode. The VLE, LSP and userop tests
 run in it too. On Ghidra built from source at 795a611 it gets some e200 instructions wrong
-where `PcodeEmulator` gets them right: 694 of the 132,437 VLE results (`e_cmph16i`, the sign
+where `PcodeEmulator` gets them right: 711 of the 142,954 VLE results (`e_cmph16i`, the sign
 and zero extension instructions, and `sthbrx` when rS is rB) and 1,996 of the 156,000 LSP tests (the
 halfword multiply-accumulates and many saturation tests). The cause is three faults in
 Ghidra's JIT, in how it extends values narrower than a JVM `int` or `long`. The same p-code is

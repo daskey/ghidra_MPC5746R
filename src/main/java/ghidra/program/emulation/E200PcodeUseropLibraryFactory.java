@@ -57,8 +57,9 @@ import ghidra.program.model.pcode.Varnode;
  * convert between single and IEEE binary16.</li>
  * <li>A system call, an illegal instruction, a trap whose condition holds, {@code wait} and
  * the instructions the e200z4 does not implement (the TLB instructions, which an MPU core lacks,
- * and the string instructions {@code lswx} and {@code stswx}) stop the emulator through
- * {@code emu_swi()}, as a software interrupt. In {@code PcodeEmulator}, resuming continues
+ * and the string instructions {@code lswi}, {@code lswx}, {@code stswi} and {@code stswx})
+ * stop the emulator through {@code emu_swi()}, as a software interrupt. In
+ * {@code PcodeEmulator}, resuming continues
  * with the next instruction and the destination register unchanged. The JIT emulator stops
  * with the counter on the instruction, so resuming runs it again: set the counter past it to
  * go on.</li>
@@ -105,7 +106,11 @@ public class E200PcodeUseropLibraryFactory implements PcodeUseropLibraryFactory 
 			return "";
 		}
 
-		/** The body for an instruction the e200z4 does not execute: keep the output, interrupt */
+		/**
+		 * The body for an instruction the e200z4 does not execute: interrupt, then give the
+		 * output what it held, for an emulator that ignores software interrupts. (After an
+		 * interrupt, PcodeEmulator goes on after the operation and leaves its output as it was.)
+		 */
 		private static String unimplemented(List<Varnode> args, String keep) {
 			return args.get(0) == null ? "emu_swi();" : """
 					emu_swi();
@@ -244,6 +249,18 @@ public class E200PcodeUseropLibraryFactory implements PcodeUseropLibraryFactory 
 			return builder.params("s", "a", "b")
 					.body(args -> unimplemented(args, "*[ram]:1 (a + b)"))
 					.build();
+		}
+
+		/** lswi, which this language gives as an operation (e200_isa.sinc): it loads nothing */
+		@PcodeUserop
+		public SleighPcodeUseropDefinition lswiOp(BuilderStage1 builder) {
+			return builder.params("d", "a", "nb").body(args -> unimplemented(args, null)).build();
+		}
+
+		/** stswi, which this language gives as an operation (e200_isa.sinc): it stores nothing */
+		@PcodeUserop
+		public SleighPcodeUseropDefinition stswiOp(BuilderStage1 builder) {
+			return builder.params("s", "a", "nb").body(args -> unimplemented(args, null)).build();
 		}
 
 		@PcodeUserop

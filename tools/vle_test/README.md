@@ -9,14 +9,18 @@ The instructions tested are listed in `mnemonics.txt`: those that four firmware 
 the MPC5746R use, except the ones with opaque semantics (DCR, MPU, decorated storage, MSR
 and interrupt control, barriers), plus the record, carry and overflow forms of the integer
 instructions they use and every form of the conditional branch. That is integer arithmetic
-with CA, OV and SO, logic, shifts and rotates, compares, CR logic and the CR, XER and SPR
-moves the model covers, loads and stores in all addressing forms including byte-reversed
+with CA, OV and SO, logic, shifts and rotates, compares, CR logic, the CR moves, `mcrxr`, and
+`mfspr` and `mtspr` of XER, LR and CTR (of any other SPR, rD is not defined), loads and stores
+in all addressing forms including byte-reversed
 and cache-bypass, load/store multiple, branches, the saturating e200z425 instructions and
 EFPU2, with the EFPU2 instructions the images do not use whose results the emulator computes
 as the hardware does (`efsnabs`, `efsnmadd`, the `efscmp` compares, `efsctuf` and `efsctsf`).
+The string instructions are left out: EIS does not have them, and the emulators stop on them,
+which `tools/userop_test` checks.
 
 `RunVleTests.java` decodes random instruction words (biased toward the X-form and EFPU2
-opcodes, some with the operand fields cleared) and keeps up to N distinct encodings of each
+opcodes, some with the operand fields cleared, and toward `mfspr` and `mtspr` of XER, LR and
+CTR) and keeps up to N distinct encodings of each
 mnemonic. Each encoding is stepped once from each of M random states: r0-r31, cr0-cr7, SO,
 OV, CA, LR and CTR, with edge values (0, 1, 0x7fffffff, 0x80000000, 0xffffffff, shift
 counts around 32, CTR near 1). For EFPU2 the GPRs hold normal single-precision values of
@@ -54,22 +58,22 @@ with the pattern before the runs, and compared after each run to find its stores
 
 ## Results
 
-With the arguments above, on Ghidra built from source at 795a611: 11,129 encodings of 290
-mnemonics, 133,548 runs. 132,437 results agree with the model and none differ; 1,111 are
+With the arguments above, on Ghidra built from source at 795a611: 12,095 encodings of 314
+mnemonics, 145,140 runs. 142,954 results agree with the model and none differ; 2,186 are
 skipped (below).
 
-In `JitPcodeEmulator`, Ghidra's JIT at 795a611 gives 694 results that differ, from two
+In `JitPcodeEmulator`, Ghidra's JIT at 795a611 gives 711 results that differ, from two
 faults in how it extends narrow values (see `tools/jit_check`):
 
 | Instructions | Results that differ | Fault |
 |---|---|---|
-| `e_cmph16i` | 232 of 712 | a signed compare reads a 2-byte constant as positive |
-| `se_extsb`, `se_extsh`, `se_extzb`, `se_extzh` | 407 of 1,175 | a part of a register is read with the register's other bytes |
-| `extsb`, `extsb.`, `extsh`, `extsh.` | 43 of 1,963 | the same |
-| `sthbrx` with rS = rB | 12 of 490 | the same |
+| `e_cmph16i` | 248 of 728 | a signed compare reads a 2-byte constant as positive |
+| `se_extsb`, `se_extsh`, `se_extzb`, `se_extzh` | 425 of 1,193 | a part of a register is read with the register's other bytes |
+| `extsb`, `extsb.`, `extsh`, `extsh.` | 36 of 1,956 | the same |
+| `sthbrx` with rS = rB | 2 of 480 | the same |
 
 With `tools/jit_check/ghidra-jit-extension.patch` applied to Ghidra, the JIT's results are
-the interpreter's: 132,437 agree with the model and none differ.
+the interpreter's: 142,954 agree with the model and none differ.
 
 In an earlier run of 130,188 (283 mnemonics), Ghidra's own semantics for the instructions
 that `e200_isa.sinc` corrects gave 5,688 results that differ, all in these instructions of
@@ -94,4 +98,8 @@ module's p-code deliberately differs (see the modelling notes in the module READ
 - accesses that wrap past 0xFFFFFFFF, where the emulator stops with a fault
 - `efsmax`/`efsmin` of operands that are not zero or normal numbers, which the module models
   with IEEE p-code, and of equal values, which differ only in the sign of zero
+- `efssqrt` of operands other than +0 and positive normal numbers, also IEEE p-code
+- `lwarx` at an address that is not a multiple of 4, where the core takes an alignment
+  interrupt
+- `mtocrf` with a mask that selects no field or more than one, which leaves the CR undefined
 - `se_bctr`/`se_bctrl` with an odd CTR, which the p-code does not round down

@@ -28,6 +28,8 @@ def expected_and_actual(row, image):
     expected = list(initial)
     masks = [None] * len(STATE)
     for n, v in result.gpr.items():
+        if isinstance(v, tuple):  # only the bits of the mask are defined
+            masks[n], v = v
         expected[n] = v & model.M32
     for n, v in result.cr.items():
         if isinstance(v, tuple):  # only the GT bit is defined

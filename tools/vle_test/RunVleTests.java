@@ -3,10 +3,12 @@
 // tools/vle_test/vle_tests.py, which checks the results against an independent model.
 //
 // Encodings are random 16- and 32-bit words that Ghidra decodes as one of the mnemonics in
-// the list (the decoding itself is checked against GNU objdump, see the module README). Each is run
-// once per state from a fresh set of registers. Memory holds the test image (zeros, with the
-// encodings 8 bytes apart from the start of the program) and, outside it, a pattern that the model
-// reproduces; stores are recorded and then undone.
+// the list (the decoding itself is checked against GNU objdump, see the module README); X-form
+// and EFPU2 words get more tries, and mfspr and mtspr words name mostly XER, LR and CTR, the
+// special registers the state holds. Each is run once per state from a fresh set of registers.
+// Memory holds the test image (zeros, with the encodings 8 bytes apart from the start of the
+// program) and, outside it, a pattern that the model reproduces; stores are recorded and then
+// undone.
 //
 // The JIT translates each instruction into a passage of its own and runs it once per state: an
 // empty inject after the instruction ends the passage there, a counter stops a branch back to
@@ -360,6 +362,16 @@ public class RunVleTests extends GhidraScript {
 					// operand fields zero, as in single-operand forms (mfcr, efsabs, ...)
 					word[1] &= (byte) 0xe0;
 					word[2] &= 0x07;
+				}
+			}
+			if (major == 0 && rng.nextInt(16) == 0) {
+				// mfspr or mtspr of XER, LR or CTR, the special registers the state holds, or
+				// now and then of any other; the field holds the SPR number's halves swapped
+				int spr = rng.nextInt(4) == 0 ? rng.nextInt(1024) : new int[] { 1, 8, 9 }[rng.nextInt(3)];
+				int w = 31 << 26 | rng.nextInt(32) << 21 | ((spr & 0x1f) << 5 | spr >> 5) << 11 |
+					(rng.nextBoolean() ? 339 : 467) << 1;
+				for (int k = 0; k < 4; k++) {
+					word[k] = (byte) (w >>> (24 - 8 * k));
 				}
 			}
 			PseudoInstruction instruction;

@@ -46,22 +46,22 @@ On Ghidra at 795a611, with the tests' arguments in their READMEs:
 
 | Test | `PcodeEmulator` | JIT | JIT with the patch |
 |---|---|---|---|
-| `tools/vle_test` (133,548 runs) | 132,437 agree, none differ | 694 differ | none differ |
+| `tools/vle_test` (145,140 runs) | 142,954 agree, none differ | 711 differ | none differ |
 | `tools/lsp_test` (156,000 tests) | all match | 1,996 mismatches in 76 instructions | all match |
-| `tools/userop_test` (9,518 checks) | all pass | all pass | all pass |
+| `tools/userop_test` (9,671 checks, 9,608 in the JIT) | all pass | all pass | all pass |
 
 Fault 1, parts of registers:
 
-- `se_extsb`, `se_extsh`, `se_extzb` and `se_extzh`: 407 of 1,175 results.
-- `extsb`, `extsh` and their record forms: 43 of 1,963 results.
-- `sthbrx` when rS is rB: 12 of 490 results.
+- `se_extsb`, `se_extsh`, `se_extzb` and `se_extzh`: 425 of 1,193 results.
+- `extsb`, `extsh` and their record forms: 36 of 1,956 results.
+- `sthbrx` when rS is rB: 2 of 480 results.
 - The LSP halfword multiply-accumulates: 1,654 mismatches. These are `zvmhsfaahs`,
   `zvmhsfanhs`, `zvmhsfraahs`, `zvmhsfranhs`, `zvmhsiaahs`, `zvmhsianhs`, `zvmhsuiaahs`,
   `zvmhsuianhs`, `zvmhuiaahs` and `zvmhuianhs`, at up to 223 of 250 tests each.
 
 Fault 2, signed operations on narrow constants:
 
-- `e_cmph16i`: 232 of 712 results.
+- `e_cmph16i`: 248 of 728 results.
 - The saturation tests of 70 LSP instructions: 342 mismatches. These are `zvneghs` (41),
   `zvabshs` (40), `zvneghos` (27), and the fractional multiplies and dot products (2 to 8
   each).

@@ -1,10 +1,11 @@
 // Runs instructions whose semantics are p-code operations (userops) in Ghidra's PcodeEmulator,
 // or with the argument "jit" in its JIT-accelerated form (JitPcodeEmulator), and checks what
-// this extension's userop library (mpc5746r.e200) makes them do: MSR[EE]
-// writes, interrupt returns, barriers, the MPU table, decorated storage, traps and system calls,
-// dcbz, the performance monitor registers, the half-precision conversions and the EFPU2
-// arithmetic, compares and conversions. It also checks the reservation that lwarx sets for
-// stwcx., whose semantics are plain p-code.
+// this extension's userop library (mpc5746r.e200) makes them do: MSR[EE] writes, interrupt
+// returns, barriers, the MPU table, decorated storage, traps and system calls, the instructions
+// the e200z4 does not implement, dcbz, the performance monitor registers, the half-precision
+// conversions and the EFPU2 arithmetic, compares and conversions. It also checks things whose
+// semantics are plain p-code: mtmsr, the moves to and from XER, and the reservation that lwarx
+// sets for stwcx.
 //
 // Each case decodes its instruction words with the current program's language and checks the
 // mnemonic first, so a case cannot pass on a different instruction. Run it on a blank program
@@ -132,6 +133,18 @@ public class RunUseropTests extends GhidraScript {
 			return this;
 		}
 
+		/** Finish the instruction a software interrupt stopped in (PcodeEmulator only) */
+		Machine resume() {
+			try {
+				thread.finishInstruction();
+				interrupted = false;
+			}
+			catch (InterruptPcodeExecutionException e) {
+				interrupted = true;
+			}
+			return this;
+		}
+
 		long pc() {
 			return thread.getCounter().getOffset();
 		}
@@ -197,9 +210,11 @@ public class RunUseropTests extends GhidraScript {
 			library.getUserops().keySet());
 
 		msr();
+		xer();
 		interruptReturns();
 		barriers();
 		softwareInterrupts();
+		unimplemented();
 		decoratedStorage();
 		cache();
 		mpu();
@@ -270,6 +285,102 @@ public class RunUseropTests extends GhidraScript {
 				.set("r3", 0x7FFF)
 				.step();
 		expect("wrtee r3 (EE clear)", "MSR", m.get("MSR"), 0x1000);
+		// mtmsr puts rS in the whole MSR, as Book E has it; mtmsr is plain p-code
+		m = machine().code("mtmsr r3 (CE set, EE and ME clear)", "mtmsr", 0x7C600124)
+				.set("MSR", 0x9000)
+				.set("r3", 0x00020000)
+				.step();
+		expect("mtmsr r3 (CE set, EE and ME clear)", "MSR", m.get("MSR"), 0x00020000);
+		m = machine().code("mtmsr r3 (ME set)", "mtmsr", 0x7C600124)
+				.set("MSR", 0)
+				.set("r3", 0x1000)
+				.step();
+		expect("mtmsr r3 (ME set)", "MSR", m.get("MSR"), 0x1000);
+		m = machine().code("mfmsr r3", "mfmsr", 0x7C6000A6).set("MSR", 0x00029230).step();
+		expect("mfmsr r3", "r3", m.get("r3"), 0x00029230);
+	}
+
+	/**
+	 * mtspr and mfspr of XER move SO, OV and CA too, which Ghidra keeps in registers of their
+	 * own (e200_isa.sinc); plain p-code
+	 */
+	void xer() throws Exception {
+		Machine m = machine().code("mtspr XER,r3", "mtspr", 0x7C6103A6)
+				.set("r3", 0xA000007FL)
+				.set("xer_so", 0)
+				.set("xer_ov", 1)
+				.set("xer_ca", 0)
+				.step();
+		expect("mtspr XER,r3", "SO", m.get("xer_so"), 1);
+		expect("mtspr XER,r3", "OV", m.get("xer_ov"), 0);
+		expect("mtspr XER,r3", "CA", m.get("xer_ca"), 1);
+		expect("mtspr XER,r3", "XER", m.get("XER"), 0xA000007FL);
+		m = machine().code("mfspr r4,XER", "mfspr", 0x7C8102A6)
+				.set("XER", 0x0000001FL)
+				.set("xer_so", 1)
+				.set("xer_ov", 1)
+				.set("xer_ca", 0)
+				.step();
+		expect("mfspr r4,XER", "r4", m.get("r4"), 0xC000001FL);
+		// addo r5,r3,r3 overflows, mfspr r4,XER finds SO and OV set, mtspr XER,r6 clears them
+		m = machine().code("addo; mfspr r4,XER; mtspr XER,r6", "addo", 0x7CA31E14, 0x7C8102A6,
+			0x7CC103A6)
+				.set("r3", 0x40000000L)
+				.set("r6", 0)
+				.set("XER", 0)
+				.set("xer_so", 0)
+				.set("xer_ov", 0)
+				.set("xer_ca", 0)
+				.step()
+				.step();
+		expect("mfspr r4,XER after an overflow", "r4", m.get("r4"), 0xC0000000L);
+		m.step();
+		expect("mtspr XER,r6 of 0", "SO", m.get("xer_so"), 0);
+		expect("mtspr XER,r6 of 0", "OV", m.get("xer_ov"), 0);
+		expect("mtspr XER,r6 of 0", "next PC", m.pc(), m.codeAddress + 12);
+	}
+
+	/**
+	 * The instructions the e200z4 does not implement stop the emulator: the string instructions,
+	 * which EIS leaves out, and the TLB instructions, which a core with an MPU lacks. Registers
+	 * and memory are as they were, and in PcodeEmulator finishing the instruction changes
+	 * nothing either. lswi and stswi, which Ghidra gives as loads and stores, are operations in
+	 * this language (e200_isa.sinc).
+	 */
+	void unimplemented() throws Exception {
+		Object[][] instructions = { { "lswi", 0x7CA334AA }, { "stswi", 0x7CA335AA },
+			{ "lswx", 0x7CA3242A }, { "stswx", 0x7CA3252A }, { "tlbre", 0x7C000764 },
+			{ "tlbwe", 0x7CA327A4 }, { "tlbsx", 0x7CA32724 }, { "tlbivax", 0x7C032624 },
+			{ "tlbsync", 0x7C00046C } };
+		byte[] data = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, (byte) 0x88 };
+		for (Object[] i : instructions) {
+			String name = (String) i[0];
+			Machine m = machine().code(name, name, (Integer) i[1])
+					.set("r3", DATA)
+					.set("r4", 4)
+					.set("r5", 0xA5A5A5A5L)
+					.set("r6", 0x5A5A5A5AL)
+					.set("XER", 6);
+			m.write(DATA, data);
+			m.step();
+			check(name, "an interrupt", m.interrupted, "none");
+			expect(name, "PC", m.pc(), m.codeAddress);
+			unchanged(name, m, data);
+			if (!jit) {
+				m.resume();
+				check(name + " finished", "no interrupt", !m.interrupted, "an interrupt");
+				expect(name + " finished", "next PC", m.pc(), m.codeAddress + 4);
+				unchanged(name + " finished", m, data);
+			}
+		}
+	}
+
+	private void unchanged(String name, Machine m, byte[] data) {
+		expect(name, "r3", m.get("r3"), DATA);
+		expect(name, "r4", m.get("r4"), 4);
+		expect(name, "r5", m.get("r5"), 0xA5A5A5A5L);
+		expect(name, "r6", m.get("r6"), 0x5A5A5A5AL);
+		expect(name, "memory at rA", m.read(DATA, data.length), new BigInteger(1, data).longValue());
 	}
 
 	void interruptReturns() throws Exception {
