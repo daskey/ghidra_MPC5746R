@@ -8,41 +8,129 @@
 #
 # Encodings: NXP GNU binutils 2.28 for e200 (bin.2-28-efs2) and EREF 2.0.
 #
+# The arithmetic, fused multiply-add, compare, sign and float-to-integer
+# instructions compute the p-code float operation first and then pass its result,
+# with the operands, to a p-code operation (userop): the EFPU2's results follow rules
+# the p-code float operations cannot express (no infinities, NaNs or denormals,
+# saturation on overflow and in conversions, a single rounding in the fused forms,
+# NaNs ordered above the largest numbers in compares). The emulators compute the
+# operation from the operands as the hardware does (Efpu2.java, through
+# E200PcodeUseropLibraryFactory and, for the deprecated emulator,
+# E200EmulateInstructionStateModifier). For the decompiler and the analyzers, the
+# callotherfixups of ppc_32_e200.cspec return the float operation's result unchanged,
+# so they read the float operations as before. The operation never comes first in its
+# instruction: the decompiler does not mark the first operation it injects as the start
+# of the instruction, and then lets the instruction it decoded just before, often one
+# elsewhere in the function, fall through into it.
+#
 # Modelling notes:
-# - Conversions to integer are C-style truncations, as elsewhere in Ghidra.
-#   Hardware saturation of out-of-range values and NaN inputs is not modelled.
-# - SPEFSCR status and sticky bits are not updated.
+# - SPEFSCR is neither read nor written: rounding is to nearest even, the mode
+#   after reset, and no status or sticky bit is set.
 # - Compares write the GT bit of the CR field; the other three bits are
 #   undefined by the architecture and are left unchanged.
-# - The fused multiply-add instructions round once in hardware; the p-code
-#   rounds after the multiply as well.
+# - efsmax, efsmin and efssqrt, and the conversions from integers (exact or
+#   rounded to nearest even), are plain p-code, without the hardware's rules for
+#   NaN, infinite and denormal operands.
 
 define pcodeop convertFloatToHalf;
 define pcodeop convertHalfToFloat;
 
+# Each takes the p-code float operation's result first, then the operands.
+# a + b, a - b, a * b, a / b
+define pcodeop floatAdd;
+define pcodeop floatSubtract;
+define pcodeop floatMultiply;
+define pcodeop floatDivide;
+# a * b + d, a * b - d, -(a * b + d), -(a * b - d), rounded once
+define pcodeop floatMultiplyAdd;
+define pcodeop floatMultiplySubtract;
+define pcodeop floatNegativeMultiplyAdd;
+define pcodeop floatNegativeMultiplySubtract;
+# |a|, -|a|, -a: the sign bit alone
+define pcodeop floatAbsolute;
+define pcodeop floatNegativeAbsolute;
+define pcodeop floatNegate;
+# a > b, a < b, a == b, one byte 0 or 1
+define pcodeop floatCompareGreater;
+define pcodeop floatCompareLess;
+define pcodeop floatCompareEqual;
+# Saturating conversions, rounding to nearest even or toward zero; a fraction is the
+# value times 2^32 (unsigned) or 2^31 (signed)
+define pcodeop convertFloatToUnsignedInteger;
+define pcodeop convertFloatToSignedInteger;
+define pcodeop convertFloatToUnsignedFraction;
+define pcodeop convertFloatToSignedFraction;
+define pcodeop convertFloatToUnsignedIntegerTowardZero;
+define pcodeop convertFloatToSignedIntegerTowardZero;
+
 # efsadd rD,rA,rB
-:efsadd D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C0 { D = A f+ B; }
+:efsadd D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C0 {
+	local plain:4 = A f+ B;
+	D = floatAdd(plain, A, B);
+}
 # efssub rD,rA,rB
-:efssub D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C1 { D = A f- B; }
+:efssub D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C1 {
+	local plain:4 = A f- B;
+	D = floatSubtract(plain, A, B);
+}
 # efsmul rD,rA,rB
-:efsmul D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C8 { D = A f* B; }
+:efsmul D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C8 {
+	local plain:4 = A f* B;
+	D = floatMultiply(plain, A, B);
+}
 # efsdiv rD,rA,rB
-:efsdiv D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C9 { D = A f/ B; }
+:efsdiv D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C9 {
+	local plain:4 = A f/ B;
+	D = floatDivide(plain, A, B);
+}
 
 # efsabs rD,rA
-:efsabs D,A			is OP=4 & D & A & BITS_11_15=0 & XOP_0_10=0x2C4 { D = abs(A); }
+:efsabs D,A			is OP=4 & D & A & BITS_11_15=0 & XOP_0_10=0x2C4 {
+	local plain:4 = abs(A);
+	D = floatAbsolute(plain, A);
+}
 # efsnabs rD,rA
-:efsnabs D,A		is OP=4 & D & A & BITS_11_15=0 & XOP_0_10=0x2C5 { D = f- abs(A); }
+:efsnabs D,A		is OP=4 & D & A & BITS_11_15=0 & XOP_0_10=0x2C5 {
+	local plain:4 = f- abs(A);
+	D = floatNegativeAbsolute(plain, A);
+}
 # efsneg rD,rA
-:efsneg D,A			is OP=4 & D & A & BITS_11_15=0 & XOP_0_10=0x2C6 { D = f- A; }
+:efsneg D,A			is OP=4 & D & A & BITS_11_15=0 & XOP_0_10=0x2C6 {
+	local plain:4 = f- A;
+	D = floatNegate(plain, A);
+}
 
 # efscmpgt/efststgt crfD,rA,rB: result in the GT bit of crfD
-:efscmpgt CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2CC { CRFD[2,1] = A f> B; }
-:efscmplt CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2CD { CRFD[2,1] = A f< B; }
-:efscmpeq CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2CE { CRFD[2,1] = A f== B; }
-:efststgt CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2DC { CRFD[2,1] = A f> B; }
-:efststlt CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2DD { CRFD[2,1] = A f< B; }
-:efststeq CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2DE { CRFD[2,1] = A f== B; }
+:efscmpgt CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2CC {
+	local plain:1 = A f> B;
+	local result:1 = floatCompareGreater(plain, A, B);
+	CRFD[2,1] = result;
+}
+:efscmplt CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2CD {
+	local plain:1 = A f< B;
+	local result:1 = floatCompareLess(plain, A, B);
+	CRFD[2,1] = result;
+}
+:efscmpeq CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2CE {
+	local plain:1 = A f== B;
+	local result:1 = floatCompareEqual(plain, A, B);
+	CRFD[2,1] = result;
+}
+:efststgt CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2DC {
+	local plain:1 = A f> B;
+	local result:1 = floatCompareGreater(plain, A, B);
+	CRFD[2,1] = result;
+}
+:efststlt CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2DD {
+	local plain:1 = A f< B;
+	local result:1 = floatCompareLess(plain, A, B);
+	CRFD[2,1] = result;
+}
+:efststeq CRFD,A,B	is OP=4 & CRFD & BITS_21_22=0 & A & B & XOP_0_10=0x2DE {
+	local plain:1 = A f== B;
+	local result:1 = floatCompareEqual(plain, A, B);
+	CRFD[2,1] = result;
+}
 
 # Integer and fraction to float
 :efscfui D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2D0 {
@@ -60,27 +148,34 @@ define pcodeop convertHalfToFloat;
 	D = int2float(B) f/ int2float(scale);
 }
 
-# Float to integer and fraction. The non-z forms use the current rounding mode,
-# modelled as round to nearest.
+# Float to integer and fraction, saturating. The non-z forms use the current
+# rounding mode, modelled as round to nearest even; the z forms round toward zero.
 :efsctui D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2D4 {
-	tmp:8 = trunc(round(B));
-	D = tmp:4;
+	local plain:8 = trunc(round(B));
+	D = convertFloatToUnsignedInteger(plain:4, B);
 }
-:efsctsi D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2D5 { D = trunc(round(B)); }
+:efsctsi D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2D5 {
+	local plain:4 = trunc(round(B));
+	D = convertFloatToSignedInteger(plain, B);
+}
 :efsctuf D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2D6 {
 	scale:8 = 0x100000000;
-	tmp:8 = trunc(round(B f* int2float(scale)));
-	D = tmp:4;
+	local plain:8 = trunc(round(B f* int2float(scale)));
+	D = convertFloatToUnsignedFraction(plain:4, B);
 }
 :efsctsf D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2D7 {
 	scale:8 = 0x80000000;
-	D = trunc(round(B f* int2float(scale)));
+	local plain:4 = trunc(round(B f* int2float(scale)));
+	D = convertFloatToSignedFraction(plain, B);
 }
 :efsctuiz D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2D8 {
-	tmp:8 = trunc(B);
-	D = tmp:4;
+	local plain:8 = trunc(B);
+	D = convertFloatToUnsignedIntegerTowardZero(plain:4, B);
 }
-:efsctsiz D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2DA { D = trunc(B); }
+:efsctsiz D,B		is OP=4 & D & BITS_16_20=0 & B & XOP_0_10=0x2DA {
+	local plain:4 = trunc(B);
+	D = convertFloatToSignedIntegerTowardZero(plain, B);
+}
 
 # ---- EFPU2 additions ----------------------------------------------------------
 
@@ -103,13 +198,25 @@ define pcodeop convertHalfToFloat;
 }
 
 # efsmadd rD,rA,rB: rD = rA * rB + rD
-:efsmadd D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C2 { D = (A f* B) f+ D; }
+:efsmadd D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C2 {
+	local plain:4 = (A f* B) f+ D;
+	D = floatMultiplyAdd(plain, A, B, D);
+}
 # efsmsub rD,rA,rB: rD = rA * rB - rD
-:efsmsub D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C3 { D = (A f* B) f- D; }
+:efsmsub D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2C3 {
+	local plain:4 = (A f* B) f- D;
+	D = floatMultiplySubtract(plain, A, B, D);
+}
 # efsnmadd rD,rA,rB: rD = -(rA * rB + rD)
-:efsnmadd D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2CA { D = f- ((A f* B) f+ D); }
+:efsnmadd D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2CA {
+	local plain:4 = f- ((A f* B) f+ D);
+	D = floatNegativeMultiplyAdd(plain, A, B, D);
+}
 # efsnmsub rD,rA,rB: rD = -(rA * rB - rD)
-:efsnmsub D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2CB { D = f- ((A f* B) f- D); }
+:efsnmsub D,A,B		is OP=4 & D & A & B & XOP_0_10=0x2CB {
+	local plain:4 = f- ((A f* B) f- D);
+	D = floatNegativeMultiplySubtract(plain, A, B, D);
+}
 
 # efssqrt rD,rA
 :efssqrt D,A		is OP=4 & D & A & BITS_11_15=0 & XOP_0_10=0x2C7 { D = sqrt(A); }
