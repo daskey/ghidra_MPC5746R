@@ -38,6 +38,6 @@ python -c "open('blank.bin', 'wb').write(bytes(0x1000))"
 ```
 
 It prints each failed check and the number of checks, and the script fails if any check
-failed. On Ghidra built from source at 795a611 all 9,503 checks pass. Without the library,
+failed. On Ghidra built from source at 795a611 all 9,518 checks pass. Without the library,
 the emulator stops at the first instruction,
 `wrteei`, because its userop is not defined.
