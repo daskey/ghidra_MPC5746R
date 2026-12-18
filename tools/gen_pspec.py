@@ -92,9 +92,6 @@ def main():
          p-code emulators: this extension's E200PcodeUseropLibraryFactory. Ghidra's "ppc"
          library only adds AltiVec vperm, which the e200 lacks. -->
     <property key="useropLibs" value="mpc5746r.e200"/>
-    <!-- The same for the deprecated emulator behind EmulatorHelper, which reads no userop
-         library: the EFPU2 operations and those that need only registers and memory -->
-    <property key="emulateInstructionStateModifierClass" value="ghidra.program.emulation.E200EmulateInstructionStateModifier"/>
     <!-- Replaced by the constant propagation of this extension's PowerPC e200 analyzer.
          Ghidra runs the Basic one for processors that no other claims, and without the
          stock PowerPC module it would repeat the same constant propagation. -->

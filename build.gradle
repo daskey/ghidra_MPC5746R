@@ -27,17 +27,3 @@ task distributeExtension {
 
 // Generators and tests for developing the module stay out of the zip
 buildExtension.exclude 'tools/**', 'lsp_tests.*', 'lsp_results.tsv', '**/__pycache__/**'
-
-// E200EmulateInstructionStateModifier serves the deprecated emulator behind EmulatorHelper,
-// which Ghidra marks for removal: against a Ghidra that no longer has the class it extends, the
-// extension builds without it
-def legacyEmulator = fileTree(new File(ghidraInstallDir, "Ghidra/Framework/Emulation/lib"))
-		.matching { include '*.jar' }
-		.any { jar ->
-			new java.util.zip.ZipFile(jar).withCloseable {
-				it.getEntry('ghidra/pcode/emulate/EmulateInstructionStateModifier.class') != null
-			}
-		}
-if (!legacyEmulator) {
-	compileJava.exclude '**/E200EmulateInstructionStateModifier.java'
-}
