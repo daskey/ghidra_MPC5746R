@@ -13,10 +13,9 @@
 # with the operands, to a p-code operation (userop): the EFPU2's results follow rules
 # the p-code float operations cannot express (no infinities, NaNs or denormals,
 # saturation on overflow and in conversions, a single rounding in the fused forms,
-# NaNs ordered above the largest numbers in compares). The emulators compute the
+# NaNs ordered above the largest numbers in compares). The p-code emulator computes the
 # operation from the operands as the hardware does (Efpu2.java, through
-# E200PcodeUseropLibraryFactory and, for the deprecated emulator,
-# E200EmulateInstructionStateModifier). For the decompiler and the analyzers, the
+# E200PcodeUseropLibraryFactory). For the decompiler and the analyzers, the
 # callotherfixups of ppc_32_e200.cspec return the float operation's result unchanged,
 # so they read the float operations as before. The operation never comes first in its
 # instruction: the decompiler does not mark the first operation it injects as the start

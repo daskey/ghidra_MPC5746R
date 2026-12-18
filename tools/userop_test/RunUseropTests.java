@@ -2,9 +2,8 @@
 // and checks what this extension's userop library (mpc5746r.e200) makes them do: MSR[EE]
 // writes, interrupt returns, barriers, the MPU table, decorated storage, traps and system calls,
 // dcbz, the performance monitor registers, the half-precision conversions and the EFPU2
-// arithmetic, compares and conversions. The cases that need only registers and memory run in
-// the deprecated emulator behind EmulatorHelper as well, which this extension's
-// E200EmulateInstructionStateModifier serves.
+// arithmetic, compares and conversions. It also checks the reservation that lwarx sets for
+// stwcx., whose semantics are plain p-code.
 //
 // Each case decodes its instruction words with the current program's language and checks the
 // mnemonic first, so a case cannot pass on a different instruction. Run it on a blank program
@@ -15,7 +14,6 @@ import java.math.BigInteger;
 import java.util.*;
 import java.util.function.*;
 
-import ghidra.app.emulator.EmulatorHelper;
 import ghidra.app.plugin.processors.sleigh.SleighLanguage;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.PseudoDisassembler;
@@ -35,12 +33,13 @@ public class RunUseropTests extends GhidraScript {
 	private AddressSpace ram;
 	private int checks;
 	private final List<String> failures = new ArrayList<>();
-	/** Whether the cases run in the deprecated emulator rather than the PcodeEmulator */
-	private boolean legacy;
 
-	/** One emulator with one thread, the code at CODE */
-	abstract class Machine {
-		/** Stopped on a software interrupt (emu_swi), or with an error in the deprecated one */
+	/** The p-code emulator with one thread, the code at CODE */
+	class Machine {
+		final PcodeEmulator emulator = new PcodeEmulator(language);
+		final PcodeThread<byte[]> thread = emulator.newThread();
+		final BytesPcodeArithmetic arithmetic = BytesPcodeArithmetic.forLanguage(language);
+		/** Stopped on a software interrupt (emu_swi) */
 		boolean interrupted;
 		int programs;
 		long codeAddress;
@@ -60,54 +59,29 @@ public class RunUseropTests extends GhidraScript {
 			return again();
 		}
 
-		/** The PC back on the last program */
-		abstract Machine again();
-
-		abstract Machine set(String register, long value);
-
-		abstract long get(String register);
-
-		abstract void write(long address, byte[] bytes);
-
-		abstract long read(long address, int size);
-
-		abstract Machine step();
-
-		abstract long pc();
-	}
-
-	class Emulated extends Machine {
-		final PcodeEmulator emulator = new PcodeEmulator(language);
-		final PcodeThread<byte[]> thread = emulator.newThread();
-		final BytesPcodeArithmetic arithmetic = BytesPcodeArithmetic.forLanguage(language);
-
-		@Override
+		/** The PC back on the last program, in VLE mode */
 		Machine again() {
 			thread.overrideCounter(ram.getAddress(codeAddress));
 			thread.overrideContextWithDefault();
 			return this;
 		}
 
-		@Override
 		Machine set(String register, long value) {
 			Register r = register(register);
 			thread.getState().setVar(r, arithmetic.fromConst(value, r.getMinimumByteSize()));
 			return this;
 		}
 
-		@Override
 		long get(String register) {
 			Register r = register(register);
 			byte[] value = thread.getState().getVar(r, PcodeExecutorStatePiece.Reason.INSPECT);
 			return arithmetic.toLong(value, PcodeArithmetic.Purpose.INSPECT);
 		}
 
-		@Override
 		void write(long address, byte[] bytes) {
 			emulator.getSharedState().setVar(ram, address, bytes.length, true, bytes);
 		}
 
-		@Override
 		long read(long address, int size) {
 			byte[] bytes = emulator.getSharedState()
 					.getVar(ram, address, size, true, PcodeExecutorStatePiece.Reason.INSPECT);
@@ -115,7 +89,6 @@ public class RunUseropTests extends GhidraScript {
 		}
 
 		/** Step one instruction; interrupted if it stopped on a software interrupt (emu_swi) */
-		@Override
 		Machine step() {
 			try {
 				thread.stepInstruction();
@@ -127,68 +100,13 @@ public class RunUseropTests extends GhidraScript {
 			return this;
 		}
 
-		@Override
 		long pc() {
 			return thread.getCounter().getOffset();
 		}
 	}
 
-	/** The deprecated emulator, which reads the processor's emulateInstructionStateModifierClass */
-	@SuppressWarnings("removal")
-	class Legacy extends Machine {
-		final EmulatorHelper helper = new EmulatorHelper(currentProgram);
-
-		@Override
-		Machine again() {
-			helper.writeRegister(helper.getPCRegister(), BigInteger.valueOf(codeAddress));
-			return this;
-		}
-
-		@Override
-		Machine set(String register, long value) {
-			helper.writeRegister(register(register), BigInteger.valueOf(value));
-			return this;
-		}
-
-		@Override
-		long get(String register) {
-			return helper.readRegister(register(register)).longValue();
-		}
-
-		@Override
-		void write(long address, byte[] bytes) {
-			helper.writeMemory(ram.getAddress(address), bytes);
-		}
-
-		@Override
-		long read(long address, int size) {
-			return new BigInteger(1, helper.readMemory(ram.getAddress(address), size)).longValue();
-		}
-
-		/** Step one instruction; interrupted if the emulator stopped with an error */
-		@Override
-		Machine step() {
-			try {
-				interrupted = !helper.step(monitor);
-			}
-			catch (Exception e) {
-				interrupted = true;
-			}
-			if (interrupted) {
-				failures.add("deprecated emulator at 0x" + Long.toHexString(codeAddress) + ": " +
-					helper.getLastError());
-			}
-			return this;
-		}
-
-		@Override
-		long pc() {
-			return helper.readRegister(helper.getPCRegister()).longValue();
-		}
-	}
-
 	Machine machine() {
-		return legacy ? new Legacy() : new Emulated();
+		return new Machine();
 	}
 
 	Register register(String name) {
@@ -256,19 +174,7 @@ public class RunUseropTests extends GhidraScript {
 		halfPrecision();
 		efpu2();
 		efpu2AgainstJava(new Random(5746), 400);
-
-		// The deprecated emulator: the cases that need only registers and memory
-		int before = checks;
-		legacy = true;
-		msr();
-		interruptReturns();
-		barriers();
-		decoratedStorage();
-		cache();
-		halfPrecision();
-		efpu2();
-		efpu2AgainstJava(new Random(5746), 100);
-		println("%d of the checks in the deprecated emulator".formatted(checks - before));
+		reservation();
 
 		for (String failure : failures) {
 			println("FAIL " + failure);
@@ -277,6 +183,41 @@ public class RunUseropTests extends GhidraScript {
 		if (!failures.isEmpty()) {
 			throw new AssertionError(failures.size() + " userop checks failed");
 		}
+	}
+
+	/** lwarx reserves; stwcx. stores only with a reservation, sets CR0[EQ] to say so and clears it */
+	void reservation() throws Exception {
+		byte[] word = { 0x11, 0x22, 0x33, 0x44 };
+		// lwarx r4,0,r3 and then stwcx. r5,0,r3
+		Machine m = machine().code("lwarx", "lwarx", 0x7C801828, 0x7CA0192D)
+				.set("r3", DATA)
+				.set("r5", 0xCAFEF00DL)
+				.set("cr0", 0xC)
+				.set("xer_so", 1)
+				.set("RESERVE", 0);
+		m.write(DATA, word);
+		m.step();
+		expect("lwarx", "r4", m.get("r4"), 0x11223344L);
+		expect("lwarx", "RESERVE", m.get("RESERVE"), 1);
+		expect("lwarx", "RESERVE_ADDRESS", m.get("RESERVE_ADDRESS"), DATA);
+		m.step();
+		expect("stwcx. after lwarx", "the word", m.read(DATA, 4), 0xCAFEF00DL);
+		expect("stwcx. after lwarx", "cr0 (EQ, SO)", m.get("cr0"), 0x3);
+		expect("stwcx. after lwarx", "RESERVE", m.get("RESERVE"), 0);
+		expect("stwcx. after lwarx", "next PC", m.pc(), m.codeAddress + 8);
+		// a second stwcx. finds no reservation
+		m.code("stwcx. without a reservation", "stwcx.", 0x7CA0192D)
+				.set("r5", 0x12345678L)
+				.set("cr0", 0xF)
+				.set("xer_so", 0)
+				.step();
+		expect("stwcx. without a reservation", "the word", m.read(DATA, 4), 0xCAFEF00DL);
+		expect("stwcx. without a reservation", "cr0", m.get("cr0"), 0);
+		expect("stwcx. without a reservation", "next PC", m.pc(), m.codeAddress + 4);
+		// lwarx with the exclusive access hint reserves too
+		m.code("lwarx EH=1", "lwarx", 0x7C801829).set("r4", 0).step();
+		expect("lwarx EH=1", "r4", m.get("r4"), 0xCAFEF00DL);
+		expect("lwarx EH=1", "RESERVE", m.get("RESERVE"), 1);
 	}
 
 	void msr() throws Exception {
