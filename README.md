@@ -435,14 +435,14 @@ decompiled, per image:
 
 | | Mean | Range |
 |---|---|---|
-| Functions | 14,577 | 14,051-15,062 |
-| Instructions | 444,433 | 418,809-463,180 |
+| Functions | 14,581 | 14,055-15,066 |
+| Instructions | 444,407 | 418,783-463,154 |
 | Decompiler failures | 0 | 0 |
-| Functions with decompiler warnings | 93 | 90-96 |
+| Functions with decompiler warnings | 94 | 91-97 |
 | Functions with `undefined` in their signature | 31 | 31 |
-| Functions with `extraout_` variables | 31 | 30-31 |
+| Functions with `extraout_` variables | 32 | 31-32 |
 | `undefinedN` in the C | 1,320 | 1,314-1,325 |
-| `DAT_` references in the C | 444 | 435-454 |
+| `DAT_` references in the C | 445 | 436-455 |
 | Pointer casts in the C | 4,312 | 4,112-4,448 |
 | Calls through `(code *)` casts | 31 | 31 |
 | Analysis time (2 CPUs) | 289 s | 270 s-309 s |
