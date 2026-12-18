@@ -126,6 +126,8 @@ define pcodeop waitForInterrupt;
 # lwarx with the exclusive access hint EH=1
 :lwarx D,RA_OR_ZERO,B,1	is OP=31 & D & RA_OR_ZERO & B & XOP_1_10=20 & BIT_0=1 {
 	ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	RESERVE = 1;
+	RESERVE_ADDRESS = ea;
 	D = *:4(ea);
 }
 
@@ -279,6 +281,29 @@ macro vleShiftRightAlgebraic(rx, n) {
 :divw. D,A,B		is $(ISVLE) & OP=31 & D & A & B & OE=0 & XOP_1_9=491 & Rc=1 {
 	D = A s/ B;
 	cr0flags(D);
+}
+
+# Load and reserve, store conditional. Ghidra's lwarx leaves the reservation unset (those
+# lines are commented out), so its stwcx. never stores: the emulators loop forever on an
+# atomic update or skip its store, depending on the CR0 that stwcx. leaves as it was, and the
+# decompiler shows the update under a test of a reservation nothing sets. Here lwarx
+# reserves, and stwcx. stores only with a reservation, sets CR0 to 0b00 || stored || XER[SO]
+# and clears the reservation either way. Whether a reservation for another address lets the
+# store happen is up to the implementation; this stores. $(ISVLE) makes these more specific
+# than Ghidra's constructors.
+:lwarx D,RA_OR_ZERO,B	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & B & XOP_1_10=20 & BIT_0=0 {
+	ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	RESERVE = 1;
+	RESERVE_ADDRESS = ea;
+	D = *:4(ea);
+}
+:stwcx. S,RA_OR_ZERO,B	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & B & XOP_1_10=150 & BIT_0=1 {
+	EA:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	stored:1 = RESERVE != 0;
+	RESERVE = 0;
+	cr0 = (stored << 1) | (xer_so & 1);
+	if (stored == 0) goto inst_next;
+	*[ram]:4 EA = S;
 }
 
 # e_lmw and e_stmw from r0 or r1. Ghidra's tables nest a subtable for each register

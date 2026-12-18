@@ -40,6 +40,10 @@ separate files:
       when 1 bits are shifted out of a negative value
     - `se_bctr` and `se_bctrl` go to CTR as is, so calls through function pointers do not
       decompile as `(*(code *)((uint)p & 0xfffffffe))()`
+    - `lwarx` sets the reservation, and `stwcx.` stores only with one, sets CR0[EQ] to say
+      whether it stored and clears it. Ghidra never set it, so its `stwcx.` never stored
+      and left CR0 as it was; an atomic update now decompiles as the update
+      (`*p = *p + 1`)
     - `e_lmw` and `e_stmw` from r0 or r1 decode with the C++ SLEIGH library (pypcode) as
       well: Ghidra's tables nest a subtable per register, 32 deep from r0 or r1, one more
       than that library resolves, so "e_stmw r0", which stores all 32 registers, did not
