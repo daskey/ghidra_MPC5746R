@@ -501,12 +501,14 @@ the Ghidra release whose PowerPC files are included.
   instructions decode; the differences are below.
 - **LSP semantics:** 156,000 randomized single-instruction tests in Ghidra's p-code
   emulator (`PcodeEmulator`) against an independent Python model of the manual's
-  pseudo-RTL; all pass. See `tools/lsp_test`.
+  pseudo-RTL; all pass, and in the JIT emulator too with Ghidra's JIT corrected (see
+  [Emulation](#emulation)). See `tools/lsp_test`.
 - **VLE semantics:** 133,500 randomized single-instruction tests of 290 integer, CR,
   branch, load/store and EFPU2 instructions, all those the test images use except the
   opaque ones, in `PcodeEmulator` against an independent Python model of the Power ISA and,
   for the EFPU2, of the SPE Programming Environments Manual and EB689; all pass (Ghidra's
-  semantics failed 5,688 of an earlier 130,188). See `tools/vle_test`.
+  semantics failed 5,688 of an earlier 130,188), and in the JIT emulator too with Ghidra's JIT
+  corrected. See `tools/vle_test`.
 - **Register usage:** the parameters of the 3,336 functions of an AUTOSAR build with DWARF,
   compared with the ELF's DWARF locations at the function's
   entry: of the 3,403 parameters DWARF places in a register, the analysis has 3,216 in the
@@ -594,13 +596,28 @@ With it:
   SPEFSCR is neither read nor written.
 - A system call, `se_illegal`, `wait`, a trap whose condition holds, and the instructions
   the e200z4 does not implement (TLB instructions, since the core has an MPU, and `lswx`
-  and `stswx`) stop the emulator with a software interrupt (`emu_swi`). Resuming continues
-  with the next instruction and the destination register unchanged. The emulator does not
-  take interrupts: SRR0, SRR1 and the MSR are left as they were.
+  and `stswx`) stop the emulator with a software interrupt (`emu_swi`). In `PcodeEmulator`,
+  resuming continues with the next instruction and the destination register unchanged. The
+  JIT emulator stops with the counter on the instruction, so resuming runs it again: set the
+  counter past it to go on. The emulators do not take interrupts: SRR0, SRR1 and the MSR are
+  left as they were.
 
 The extension does not serve the older emulator behind `EmulatorHelper`, which Ghidra marks
 for removal: it reads no userop library, so it stops at the first of these operations.
-`tools/userop_test/` checks the library in `PcodeEmulator`.
+`tools/userop_test/` checks the library in `PcodeEmulator` and `JitPcodeEmulator`.
+
+### The JIT emulator
+
+Ghidra's `JitPcodeEmulator` translates p-code into JVM bytecode. The VLE, LSP and userop tests
+run in it too. On Ghidra built from source at 795a611 it gets some e200 instructions wrong
+where `PcodeEmulator` gets them right: 694 of the 132,437 VLE results (`e_cmph16i`, the sign
+and zero extension instructions, and `sthbrx` when rS is rB) and 1,996 of the 156,000 LSP tests (the
+halfword multiply-accumulates and many saturation tests). The cause is three faults in
+Ghidra's JIT, in how it extends values narrower than a JVM `int` or `long`. The same p-code is
+right in the interpreter, and the module's SLEIGH does not work around them.
+`tools/jit_check/` has a script that shows each fault in a line of p-code, and a patch to
+Ghidra's source that corrects them. With the patch, the JIT's results are the interpreter's
+in all three tests.
 
 ## Maintenance
 
@@ -612,6 +629,7 @@ for removal: it reads no userop library, so it stops at the first of these opera
 | `tools/lsp_test/` | Emulator tests of the LSP semantics |
 | `tools/vle_test/` | Emulator tests of the VLE integer, branch, load/store and EFPU2 semantics |
 | `tools/userop_test/` | Emulator tests of the userop library (system and EFPU2 instructions) and the reservation |
+| `tools/jit_check/` | Checks of Ghidra's JIT emulator against its interpreter, and a patch to Ghidra for the faults they show |
 
 The tools are not part of the extension zip. `E200ConstantPropagation.java` is derived from
 Ghidra's `PowerPCAddressAnalyzer.java`; when syncing, check that file for changes worth

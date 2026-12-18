@@ -1,7 +1,7 @@
 # VLE semantics tests
 
 Runs VLE instructions in Ghidra's p-code emulator (`PcodeEmulator`, with the module's userop
-library) from random register states and compares every result with `vle_model.py`, an independent Python model written from the Power ISA 2.06 Book
+library), or in its JIT-accelerated form (`JitPcodeEmulator`), from random register states and compares every result with `vle_model.py`, an independent Python model written from the Power ISA 2.06 Book
 VLE and EREF 2.0 descriptions, and for EFPU2 from the SPE Programming Environments Manual
 and EB689, not from the SLEIGH or the module's Java.
 
@@ -45,11 +45,31 @@ The arguments of `RunVleTests.java` are the mnemonic list, the output, the rando
 the encodings per mnemonic, the states per encoding and the number of random words to try.
 The image must start at 0x10000000 and be 256 KB, the layout `vle_tests.py` assumes.
 
+A seventh argument picks the emulator: `pcode` (the default) or `jit`. The JIT translates
+each instruction into a passage of its own and runs that passage once for each state. An
+empty inject after the instruction ends the passage there, and the passages that its exits
+lead to are not translated. The JIT reads and writes memory at a constant address, d(0),
+directly, without the emulator's callbacks. So the 64 KB at each end of memory are filled
+with the pattern before the runs, and compared after each run to find its stores.
+
 ## Results
 
 With the arguments above, on Ghidra built from source at 795a611: 11,129 encodings of 290
 mnemonics, 133,548 runs. 132,437 results agree with the model and none differ; 1,111 are
 skipped (below).
+
+In `JitPcodeEmulator`, Ghidra's JIT at 795a611 gives 694 results that differ, from two
+faults in how it extends narrow values (see `tools/jit_check`):
+
+| Instructions | Results that differ | Fault |
+|---|---|---|
+| `e_cmph16i` | 232 of 712 | a signed compare reads a 2-byte constant as positive |
+| `se_extsb`, `se_extsh`, `se_extzb`, `se_extzh` | 407 of 1,175 | a part of a register is read with the register's other bytes |
+| `extsb`, `extsb.`, `extsh`, `extsh.` | 43 of 1,963 | the same |
+| `sthbrx` with rS = rB | 12 of 490 | the same |
+
+With `tools/jit_check/ghidra-jit-extension.patch` applied to Ghidra, the JIT's results are
+the interpreter's: 132,437 agree with the model and none differ.
 
 In an earlier run of 130,188 (283 mnemonics), Ghidra's own semantics for the instructions
 that `e200_isa.sinc` corrects gave 5,688 results that differ, all in these instructions of
