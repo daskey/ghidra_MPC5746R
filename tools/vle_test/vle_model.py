@@ -428,7 +428,6 @@ def execute(mnemonic, operands, st, length):
             else:
                 r.store(ea + 4 * i, 4, g[n])
         return r
-
     # -- 16-bit integer --
     if mnemonic.startswith('se_'):
         rx = reg(ops[0])
@@ -587,7 +586,10 @@ def execute(mnemonic, operands, st, length):
             setg(ra, rot & m if base == 'e_rlwinm' else (rot & m) | (g[ra] & ~m))
         elif base == 'e_rlw':
             ra, rs, rb = reg(ops[0]), reg(ops[1]), reg(ops[2])
-            setg(ra, rotl(g[rs], g[rb] & 31))
+            v = rotl(g[rs], g[rb] & 31)
+            setg(ra, v)
+            if record:
+                cr0(v)
         elif base in ('e_slwi', 'e_srwi'):
             ra, rs, sh = reg(ops[0]), reg(ops[1]), num(ops[2])
             v = g[rs] << sh if base == 'e_slwi' else g[rs] >> sh
@@ -679,9 +681,15 @@ def execute(mnemonic, operands, st, length):
             if x == y:
                 raise Skip('equal values: sign of zero')
             setg(rd, a if (x > y) == (base == 'efsmax') else b)
-        elif base in ('efscfsi', 'efscfui'):
-            v = s32(a) if base == 'efscfsi' else a
-            setg(rd, bits(float(v)))
+        elif base in ('efscfsi', 'efscfui', 'efscfsf', 'efscfuf'):
+            v = Fraction(s32(a) if base[-2] == 's' else a)
+            if base.endswith('f'):
+                v /= 1 << (31 if base[-2] == 's' else 32)
+            setg(rd, single(v) if v else 0)
+        elif base == 'efssqrt':
+            if not (a == 0 or (normal(a) and not a & SIGN)):
+                raise Skip('operand not +0 or a positive normal number')
+            setg(rd, bits(math.sqrt(f32(a))))  # one rounding: 53 >= 2 * 24 + 2 bits
         elif re.fullmatch(r'efsct[su][if]z?', base):
             setg(rd, efs_convert(a, base[5] == 's', base[6] == 'f', not base.endswith('z')))
         elif compares:
@@ -694,20 +702,23 @@ def execute(mnemonic, operands, st, length):
 
     # -- 32-bit X-form integer --
     d = reg(ops[0]) if ops and ops[0].startswith('r') else None
-    m = (re.fullmatch(r'(add|addc|adde|subf|subfc|subfe|neg|mullw|divw|divwu)(o)', base) or
-         re.fullmatch(r'(addc|adde|subfc|subfe)()', base))
+    m = (re.fullmatch(r'(add|addc|adde|addme|addze|subf|subfc|subfe|subfme|subfze|neg|mullw|'
+                      r'divw|divwu)(o)', base) or
+         re.fullmatch(r'(addc|adde|addme|addze|subfc|subfe|subfme|subfze)()', base))
     if m:
         op, overflow = m.group(1), bool(m.group(2))
         a = g[reg(ops[1])]
-        b = g[reg(ops[2])] if op != 'neg' else 0
+        b = g[reg(ops[2])] if len(ops) > 2 else 0
+        if op in ('addme', 'subfme'):
+            b = M32  # rB is -1
         ca = None
-        if op in ('add', 'addc', 'adde'):
-            cin = st.ca if op == 'adde' else 0
+        if op in ('add', 'addc', 'adde', 'addme', 'addze'):
+            cin = st.ca if op in ('adde', 'addme', 'addze') else 0
             full, sv = a + b + cin, s32(a) + s32(b) + cin
             if op != 'add':
                 ca = int(full > M32)
-        elif op in ('subf', 'subfc', 'subfe'):  # ~rA + rB + 1, or + CA
-            cin = st.ca if op == 'subfe' else 1
+        elif op in ('subf', 'subfc', 'subfe', 'subfme', 'subfze'):  # ~rA + rB + 1, or + CA
+            cin = 1 if op in ('subf', 'subfc') else st.ca
             full, sv = (~a & M32) + b + cin, -s32(a) - 1 + s32(b) + cin
             if op != 'subf':
                 ca = int(full > M32)
@@ -756,13 +767,8 @@ def execute(mnemonic, operands, st, length):
         setg(d, v)
         if record:
             cr0(v)
-    elif base in ('addze', 'neg'):
-        a = g[reg(ops[1])]
-        if base == 'addze':
-            v = a + st.ca
-            r.xer['ca'] = int(v > M32)
-        else:
-            v = -a
+    elif base == 'neg':
+        v = -g[reg(ops[1])]
         setg(d, v)
         if record:
             cr0(v)
@@ -810,6 +816,12 @@ def execute(mnemonic, operands, st, length):
             setg(rt, reverse(st.load(ea, size)))
         else:  # cache bypass: an ordinary load
             setg(rt, st.load(ea, size))
+    elif base == 'lwarx':
+        rt, ra = reg(ops[0]), reg_or_zero(ops[1])
+        ea = ((g[ra] if ra is not None else 0) + g[reg(ops[2])]) & M32
+        if ea & 3:
+            raise Skip('lwarx not word aligned: an alignment interrupt')
+        setg(rt, st.load(ea, 4))
     elif base in ('extsb', 'extsh', 'cntlzw'):
         s = g[reg(ops[1])]
         if base == 'cntlzw':
@@ -831,11 +843,37 @@ def execute(mnemonic, operands, st, length):
         setg(d, a if cond(field, base[4:]) else g[reg(ops[2])])
     elif base == 'mfcr':
         setg(d, sum(st.cr[i] << (4 * (7 - i)) for i in range(8)))
-    elif base == 'mtcrf':
+    elif base == 'mfocrf':
+        # the field selected; the other bits of rD are undefined
+        field = crf(ops[1])
+        shift = 4 * (7 - field)
+        r.gpr[d] = (0xF << shift, st.cr[field] << shift)
+    elif base in ('mtcrf', 'mtocrf'):
         fxm, s = num(ops[0]), g[reg(ops[1])]
+        if base == 'mtocrf' and bin(fxm).count('1') != 1:
+            raise Skip('mtocrf selecting no field or several: the CR is undefined')
         for i in range(8):
             if fxm & (0x80 >> i):
                 r.cr[i] = (s >> (4 * (7 - i))) & 0xF
+    elif base == 'mfspr':
+        # Of the special registers the state holds XER's SO, OV and CA (bits 31-29; the
+        # reserved bits and the string byte count below them are not in it), LR and CTR
+        spr = ops[1]
+        if spr == 'XER':
+            r.gpr[d] = (0xE0000000, st.so << 31 | st.ov << 30 | st.ca << 29)
+        elif spr in ('LR', 'CTR'):
+            setg(d, st.lr if spr == 'LR' else st.ctr)
+        else:
+            r.gpr[d] = (0, 0)  # a register the state does not hold: rD is not defined
+    elif base == 'mtspr':
+        spr, s = ops[0], g[reg(ops[1])]
+        if spr == 'XER':
+            r.xer['so'], r.xer['ov'], r.xer['ca'] = s >> 31 & 1, s >> 30 & 1, s >> 29 & 1
+        elif spr == 'LR':
+            r.lr = s
+        elif spr == 'CTR':
+            r.ctr = s
+        # any other: nothing the state holds changes
     else:
         raise KeyError(mnemonic)
     return r

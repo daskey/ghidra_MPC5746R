@@ -1,31 +1,48 @@
 // Runs VLE instructions with random register states in Ghidra's p-code emulator (PcodeEmulator,
-// with the module's userop library) for tools/vle_test/vle_tests.py, which checks the results
-// against an independent model.
+// with the module's userop library) or its JIT-accelerated form (JitPcodeEmulator) for
+// tools/vle_test/vle_tests.py, which checks the results against an independent model.
 //
 // Encodings are random 16- and 32-bit words that Ghidra decodes as one of the mnemonics in
-// the list (the decoding itself is checked against GNU objdump, see the module README). Each is run
-// once per state from a fresh set of registers. Memory holds the test image (zeros, with the
-// encodings 8 bytes apart from the start of the program) and, outside it, a pattern that the model
-// reproduces; stores are recorded and then undone.
+// the list (the decoding itself is checked against GNU objdump, see the module README); X-form
+// and EFPU2 words get more tries, and mfspr and mtspr words name mostly XER, LR and CTR, the
+// special registers the state holds. Each is run once per state from a fresh set of registers.
+// Memory holds the test image (zeros, with the encodings 8 bytes apart from the start of the
+// program) and, outside it, a pattern that the model reproduces; stores are recorded and then
+// undone.
+//
+// The JIT translates each instruction into a passage of its own and runs it once per state: an
+// empty inject after the instruction ends the passage there, a counter stops a branch back to
+// it, and the passages its exits lead to are not translated. It reads and writes memory at a
+// constant address (d(0)) directly, without the emulator's callbacks, so the 64 KiB at each end
+// of memory are filled beforehand and compared afterwards; elsewhere it reads and stores through
+// the callbacks, as the interpreter does.
 //
 // Args: <mnemonics.txt> <results.tsv> <seed> <encodings per mnemonic> <states per encoding>
-//       <random words to try>
+//       <random words to try> [pcode|jit]
 //@category Test
 import java.io.*;
+import java.lang.invoke.MethodHandles;
 import java.nio.file.*;
 import java.util.*;
 
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.PseudoDisassembler;
 import ghidra.app.util.PseudoInstruction;
+import ghidra.generic.util.datastruct.SemisparseByteArray;
 import ghidra.pcode.emu.PcodeEmulationCallbacks;
 import ghidra.pcode.emu.PcodeEmulator;
 import ghidra.pcode.emu.PcodeThread;
+import ghidra.pcode.emu.jit.*;
+import ghidra.pcode.emu.jit.JitBytesPcodeExecutorStatePiece.JitBytesPcodeExecutorStateSpace;
+import ghidra.pcode.emu.jit.JitPassage.AddrCtx;
+import ghidra.pcode.emu.jit.gen.tgt.JitCompiledPassage.EntryPoint;
 import ghidra.pcode.exec.PcodeArithmetic;
 import ghidra.pcode.exec.PcodeArithmetic.Purpose;
+import ghidra.pcode.exec.PcodeExecutorState;
 import ghidra.pcode.exec.PcodeExecutorStatePiece;
 import ghidra.pcode.exec.PcodeExecutorStatePiece.Reason;
 import ghidra.pcode.exec.PcodeStateCallbacks;
+import ghidra.pcode.exec.SuspendedPcodeExecutionException;
 import ghidra.program.model.address.*;
 import ghidra.program.model.lang.Register;
 
@@ -62,14 +79,83 @@ public class RunVleTests extends GhidraScript {
 		return offset >= 0 && offset < image.length ? image[(int) offset] : pattern(address);
 	}
 
+	/** Which emulator runs the instructions: "pcode" (PcodeEmulator) or "jit" (JitPcodeEmulator) */
+	private String engine = "pcode";
+
+	/** The JIT's defaults, except that a passage holds one stride */
+	static final JitConfiguration ONE_INSTRUCTION =
+		new JitConfiguration(1, 5000, 1, true, true, true, true, false);
+
+	/** Where the JIT thread's stub passage is: an empty inject, never run */
+	static final long STUB = 0x20000000L;
+
 	/**
-	 * The p-code emulator with one thread. Memory it has not been given reads as {@link #memory},
-	 * and the bytes each run stores are recorded.
+	 * A JIT thread for one instruction at a time. It stops at the first basic block after the
+	 * instruction completes, and it translates no passage but the instruction's: an exit asks
+	 * for the passage at its target, which the test never runs, and gets a stub.
+	 */
+	static class OneStepThread extends JitPcodeThread {
+		/** Whether the instruction under test branches to itself */
+		boolean toItself;
+		boolean started;
+		/** The instruction under test */
+		Address under;
+		private EntryPoint stub;
+
+		OneStepThread(String name, JitPcodeEmulator machine) {
+			super(name, machine);
+		}
+
+		/**
+		 * Called before each basic block with the number of instructions that start in it. The
+		 * passage's first block starts the instruction. For an instruction that branches to
+		 * itself, a later block that starts one is either that branch, taken, or the inject after
+		 * the instruction, and the run stops there, on the block's address. (Any other
+		 * instruction runs on to the inject, which may share a block with its last ops.)
+		 */
+		@Override
+		public void count(int instructions, int trailingOps) {
+			if (toItself && instructions > 0 && started) {
+				throw new SuspendedPcodeExecutionException(null, null);
+			}
+			started |= instructions > 0;
+		}
+
+		@Override
+		public EntryPoint getEntry(AddrCtx pcCtx) {
+			if (pcCtx.address.equals(under)) {
+				return super.getEntry(pcCtx);
+			}
+			if (stub == null) {
+				Address at = pcCtx.address.getNewAddress(STUB);
+				inject(at, "");
+				stub = super.getEntry(new AddrCtx(pcCtx.rvCtx, at));
+			}
+			return stub;
+		}
+	}
+
+	/** Blocks of memory the JIT may read or write directly: those d(0) reaches, and a margin */
+	static final long[] DIRECT_BLOCKS = directBlocks();
+
+	static long[] directBlocks() {
+		int size = SemisparseByteArray.BLOCK_SIZE;
+		int n = 0x10000 / size;
+		long[] blocks = new long[2 * n];
+		for (int i = 0; i < n; i++) {
+			blocks[i] = (long) i * size;
+			blocks[n + i] = 0xffff0000L + (long) i * size;
+		}
+		return blocks;
+	}
+
+	/**
+	 * The emulator with one thread. Memory it has not been given reads as {@link #memory}, and the
+	 * bytes each run stores are recorded.
 	 */
 	class Machine {
 		final SortedSet<Long> stored = new TreeSet<>();
-		final PcodeEmulator emulator =
-			new PcodeEmulator(currentProgram.getLanguage(), new PcodeEmulationCallbacks<byte[]>() {
+		final PcodeEmulationCallbacks<byte[]> callbacks = new PcodeEmulationCallbacks<byte[]>() {
 				@Override
 				public <A, U> AddressSetView readUninitialized(PcodeThread<byte[]> thread,
 						PcodeExecutorStatePiece<A, U> piece, AddressSetView set, Reason reason) {
@@ -100,9 +186,56 @@ public class RunVleTests extends GhidraScript {
 						}
 					}
 				}
-			});
+			};
+		final PcodeEmulator emulator = engine.equals("jit") ? jit()
+				: new PcodeEmulator(currentProgram.getLanguage(), callbacks);
 		final PcodeThread<byte[]> thread = emulator.newThread();
 		final PcodeArithmetic<byte[]> arithmetic = emulator.getArithmetic();
+		/** For the JIT: the blocks it may access directly, and what each held before the run */
+		final Map<Long, byte[]> direct = new TreeMap<>();
+		final Map<Long, byte[]> before = new TreeMap<>();
+
+		Machine() {
+			if (emulator instanceof JitPcodeEmulator) {
+				JitBytesPcodeExecutorStateSpace space =
+					((JitDefaultBytesPcodeExecutorState) emulator.getSharedState()).getForSpace(ram);
+				int size = SemisparseByteArray.BLOCK_SIZE;
+				for (long block : DIRECT_BLOCKS) {
+					byte[] data = new byte[size];
+					for (int i = 0; i < size; i++) {
+						data[i] = memory(block + i);
+					}
+					space.write(block, data, 0, size);
+					direct.put(block, space.getDirect(block));
+					before.put(block, data);
+				}
+				stored.clear();
+			}
+		}
+
+		/** The JIT emulator, with the callbacks its public constructor leaves out */
+		private PcodeEmulator jit() {
+			return new JitPcodeEmulator(currentProgram.getLanguage(), ONE_INSTRUCTION,
+				MethodHandles.lookup()) {
+				@Override
+				protected PcodeExecutorState<byte[]> createSharedState() {
+					return new JitDefaultBytesPcodeExecutorState(language, callbacks.wrapFor(null));
+				}
+
+				@Override
+				protected PcodeExecutorState<byte[]> createLocalState(PcodeThread<byte[]> thread) {
+					return new JitDefaultBytesPcodeExecutorState(language, callbacks.wrapFor(thread));
+				}
+
+				@Override
+				protected JitPcodeThread createThread(String name) {
+					return new OneStepThread(name, this);
+				}
+			};
+		}
+
+		/** Addresses that hold an empty inject, so a passage ends before them */
+		final Set<Long> stops = new HashSet<>();
 
 		void set(String name, long value) {
 			Register r = register(name);
@@ -114,13 +247,34 @@ public class RunVleTests extends GhidraScript {
 			return arithmetic.toLong(value, Purpose.INSPECT);
 		}
 
-		/** Run the instruction at the address in VLE mode; null if it completed, else why not */
-		String step(long address) {
+		/** Run the instruction at its address in VLE mode; null if it completed, else why not */
+		String step(PseudoInstruction instruction) {
+			long address = instruction.getAddress().getOffset();
 			stored.clear();
 			thread.overrideCounter(ram.getAddress(address));
 			thread.overrideContextWithDefault();
 			try {
-				thread.stepInstruction();
+				if (thread instanceof OneStepThread jit) {
+					// the passage is this one instruction: whatever its length, the next address
+					// holds an empty inject, which ends the stride and exits there
+					for (long next : new long[] { address + 2, address + 4 }) {
+						if (stops.add(next)) {
+							jit.inject(ram.getAddress(next), "");
+						}
+					}
+					jit.started = false;
+					jit.under = ram.getAddress(address);
+					jit.toItself = Arrays.asList(instruction.getFlows()).contains(jit.under);
+					try {
+						jit.getEntry(new AddrCtx(jit.getContext(), jit.getCounter())).run();
+					}
+					catch (SuspendedPcodeExecutionException e) {
+						// a branch to itself, taken, or its end: stopped there
+					}
+				}
+				else {
+					thread.stepInstruction();
+				}
 				return null;
 			}
 			catch (Exception e) {
@@ -134,6 +288,16 @@ public class RunVleTests extends GhidraScript {
 
 		/** The bytes the last run stored, in address order; memory is then as it was */
 		SortedMap<Long, Integer> takeStores() {
+			// the JIT's direct stores raise no callback: compare the blocks it may store to
+			direct.forEach((block, bytes) -> {
+				byte[] was = before.get(block);
+				int i = Arrays.mismatch(bytes, was);
+				while (i >= 0) {
+					stored.add(block + i);
+					int next = Arrays.mismatch(bytes, i + 1, bytes.length, was, i + 1, was.length);
+					i = next < 0 ? -1 : i + 1 + next;
+				}
+			});
 			SortedMap<Long, Integer> values = new TreeMap<>();
 			for (long a : stored) {
 				byte[] b = emulator.getSharedState().getVar(ram, a, 1, true, Reason.INSPECT);
@@ -145,6 +309,10 @@ public class RunVleTests extends GhidraScript {
 			stored.clear();
 			return values;
 		}
+	}
+
+	static String emulatorName(PcodeEmulator emulator) {
+		return emulator instanceof JitPcodeEmulator ? "JitPcodeEmulator" : "PcodeEmulator";
 	}
 
 	Register register(String name) {
@@ -168,6 +336,10 @@ public class RunVleTests extends GhidraScript {
 		int perMnemonic = Integer.parseInt(args[3]);
 		int states = Integer.parseInt(args[4]);
 		long attempts = Long.parseLong(args[5]);
+		engine = args.length > 6 ? args[6] : "pcode";
+		if (!engine.equals("pcode") && !engine.equals("jit")) {
+			throw new IllegalArgumentException("Engine must be pcode or jit: " + engine);
+		}
 		ram = currentProgram.getAddressFactory().getDefaultAddressSpace();
 
 		// Collect encodings: decode random words at an aligned address.
@@ -190,6 +362,16 @@ public class RunVleTests extends GhidraScript {
 					// operand fields zero, as in single-operand forms (mfcr, efsabs, ...)
 					word[1] &= (byte) 0xe0;
 					word[2] &= 0x07;
+				}
+			}
+			if (major == 0 && rng.nextInt(16) == 0) {
+				// mfspr or mtspr of XER, LR or CTR, the special registers the state holds, or
+				// now and then of any other; the field holds the SPR number's halves swapped
+				int spr = rng.nextInt(4) == 0 ? rng.nextInt(1024) : new int[] { 1, 8, 9 }[rng.nextInt(3)];
+				int w = 31 << 26 | rng.nextInt(32) << 21 | ((spr & 0x1f) << 5 | spr >> 5) << 11 |
+					(rng.nextBoolean() ? 339 : 467) << 1;
+				for (int k = 0; k < 4; k++) {
+					word[k] = (byte) (w >>> (24 - 8 * k));
 				}
 			}
 			PseudoInstruction instruction;
@@ -258,7 +440,7 @@ public class RunVleTests extends GhidraScript {
 					for (int i = 0; i < STATE.length; i++) {
 						machine.set(STATE[i], initial[i]);
 					}
-					String fault = machine.step(address.getOffset());
+					String fault = machine.step(instruction);
 					String status = fault == null ? "ok" : "fault:" + fault;
 					StringBuilder line = new StringBuilder();
 					line.append(id++).append('\t').append(address).append('\t')
@@ -288,7 +470,8 @@ public class RunVleTests extends GhidraScript {
 				}
 			}
 		}
-		println("Ran " + id + " tests of " + all.size() + " encodings");
+		println("Ran " + id + " tests of " + all.size() + " encodings in " +
+			emulatorName(machine.emulator));
 	}
 
 	/** Single-precision encodings at the edges of the EFPU2's rules */

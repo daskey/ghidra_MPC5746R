@@ -342,6 +342,85 @@ macro vleShiftRightAlgebraic(rx, n) {
 	storeReg(r24); storeReg(r25); storeReg(r26); storeReg(r27); storeReg(r28); storeReg(r29); storeReg(r30); storeReg(r31);
 }
 
+# Moves to and from XER. Ghidra keeps SO, OV and CA in registers of their own (xer_so,
+# xer_ov, xer_ca), which the arithmetic reads and writes, apart from XER, which mtspr and
+# mfspr move. So "mtspr XER" left the three flags as they were and "mfspr XER" read none of
+# them: a save and restore of XER restored no flags, and code that read XER after an
+# overflow found SO and OV clear. These keep them in step: mtspr sets the flags from bits 32
+# to 34 of rS (SO, OV, CA, in the manuals' numbering), and mfspr reads them into those bits
+# of rD, with the rest of XER as last written. BITS_11_20=0x20 (SPR 1) and $(ISVLE) make these more specific than
+# Ghidra's constructors.
+:mfspr D,SPRVAL	is $(ISVLE) & OP=31 & D & SPRVAL & BITS_11_20=0x20 & XOP_1_10=339 & BIT_0=0 {
+	D = (zext(xer_so) << 31) | (zext(xer_ov) << 30) | (zext(xer_ca) << 29) | (XER & 0x1fffffff);
+}
+:mtspr SPRVAL,S	is $(ISVLE) & OP=31 & SPRVAL & S & BITS_11_20=0x20 & XOP_1_10=467 & BIT_0=0 {
+	XER = S;
+	xer_so = S[31,1];
+	xer_ov = S[30,1];
+	xer_ca = S[29,1];
+}
+
+# Move to MSR. Ghidra's mtmsr follows the Power ISA's server category (v2.07B) and keeps
+# the old ME, EE, IS and DS bits, ORing the new EE, IS and DS into them: so mtmsr could set
+# EE but never clear it, and never changed ME. The e200z4 implements the embedded
+# category's, which puts rS in the whole MSR (EREF: "newmsr <- (rS)32:63 ... MSR <- newmsr";
+# its exceptions are for guest state, which needs the hypervisor category). $(ISVLE) makes
+# this more specific than Ghidra's constructor.
+:mtmsr S,0	is $(ISVLE) & OP=31 & S & BITS_17_20=0 & MSR_L=0 & BITS_11_15=0 & XOP_1_10=146 & BIT_0=0 {
+	MSR = S;
+}
+
+# ---- String instructions ----------------------------------------------------------
+# lswi, lswx, stswi and stswx are the Power ISA's Move Assist instructions, which EIS leaves
+# out (EREF, on XER's string length field), and the e200z6 reference manual lists all four
+# among the instructions that raise an unimplemented operation program exception. Ghidra
+# gives lswi and stswi as loads and stores (where its stswi also stores the whole of the last
+# register, not only the NB mod 4 bytes that belong to the string), and lswx and stswx as
+# operations whose result goes to rD, or is stored at rA + rB. Here all four are operations
+# with no result, which load and store nothing, and the emulators stop on them (see
+# E200PcodeUseropLibraryFactory): an emulator that goes on past one changes no register or
+# memory. Ghidra decodes lswi and stswi with 16 constructors each, by the number of whole
+# registers (BITS_13_15) and whether part of one follows (BH=0 or not); each has a
+# counterpart here with the same fields and $(ISVLE), which takes precedence, as $(ISVLE)
+# does for lswx and stswx.
+define pcodeop lswiOp;
+define pcodeop stswiOp;
+
+:lswx D,RA_OR_ZERO,B	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_21_25 & B & XOP_1_10=533 & BIT_0=0 { lswxOp(D, RA_OR_ZERO, B); }
+:stswx S,RA_OR_ZERO,B	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & B & XOP_1_10=661 & BIT_0=0 { stswxOp(S, RA_OR_ZERO, B); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=0 & BH=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=1 & BH=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=1 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=2 & BH=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=2 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=3 & BH=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=3 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=4 & BH=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=4 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=5 & BH=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=5 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=6 & BH=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=6 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=7 & BH=0 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:lswi D,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & D & RA_OR_ZERO & NB & BITS_13_15=7 & XOP_1_10=597 & BIT_0=0 { lswiOp(D, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=0 & BH=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=1 & BH=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=1 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=2 & BH=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=2 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=3 & BH=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=3 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=4 & BH=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=4 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=5 & BH=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=5 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=6 & BH=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=6 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=7 & BH=0 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+:stswi S,RA_OR_ZERO,NB	is $(ISVLE) & OP=31 & S & RA_OR_ZERO & NB & BITS_13_15=7 & XOP_1_10=725 & BIT_0=0 { stswiOp(S, RA_OR_ZERO, NB:1); }
+
 # ---- Saturated math (e200z425 rev 2, MPC5746R) ----------------------------------
 # Not in any public manual or in GNU binutils. Encodings and semantics were derived from
 # production MPC5746R firmware and checked against IDA Pro; see Ghidra PR #8829.

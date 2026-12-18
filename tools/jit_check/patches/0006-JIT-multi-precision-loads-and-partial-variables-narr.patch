@@ -1,0 +1,1021 @@
+From fc9bc4434c2594cebe4052f90ac847a9a0638c40 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 23:07:58 +0000
+Subject: [PATCH 6/6] JIT: multi-precision loads and partial variables; narrow
+ temporaries
+
+- A LOAD used as a double read only 4 of its 8 bytes before converting
+  them, which failed with "Size mismatch". It now reads all 8.
+- A LOAD of a multi-leg value took its legs in the wrong order for the
+  byte order: the big-endian path read the least-significant leg from
+  the lowest address, and the little-endian path from the highest.
+- A variable that is part of a multi-leg register (e.g., the lower 10
+  bytes of an x86 XMM register) was allocated as though it filled its
+  legs. It is now aligned only when it fills them; otherwise the shifted
+  handler keeps the other bytes of its parts, masks the bits it reads,
+  extends only the most-significant leg, and can hold a float or a
+  double. Leg types follow the byte order, and a variable that SUBPIECE
+  reads, or that is a part, is allocated as an integer.
+- A temporary narrower than an int kept the carry out of its own size
+  (e.g., from a 1-byte sum), and it showed when the temporary was tested
+  or extended. It is now extended from its own size.
+
+Tests: testLoadDoubleOpGen, testMpIntLoadStoreParts,
+testIntAddNarrowTempOpGen and testFloatVarSubPieces; in
+X86JitCodeGeneratorTest, testX86PartsOfMpIntRegisters,
+testX86ShiftsOfMpIntParts, testX86LoadStoreOfMpIntParts and
+testX86TenByteExtensions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../emu/jit/alloc/AlignedMpIntHandler.java    |  79 ++++++++-
+ .../pcode/emu/jit/alloc/IntVarAlloc.java      |  10 ++
+ .../ghidra/pcode/emu/jit/alloc/JvmLocal.java  |  30 +++-
+ .../emu/jit/alloc/ShiftedMpIntHandler.java    | 153 +++++++++++++-----
+ .../emu/jit/analysis/JitAllocationModel.java  |  64 ++++++--
+ .../pcode/emu/jit/gen/op/LoadOpGen.java       |  12 +-
+ .../gen/AbstractToyJitCodeGeneratorTest.java  | 124 ++++++++++++++
+ .../emu/jit/gen/X86JitCodeGeneratorTest.java  | 144 +++++++++++++++++
+ 8 files changed, 545 insertions(+), 71 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/AlignedMpIntHandler.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/AlignedMpIntHandler.java
+index b043de6f0b..5f5a440ae5 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/AlignedMpIntHandler.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/AlignedMpIntHandler.java
+@@ -34,6 +34,11 @@ import ghidra.program.model.pcode.Varnode;
+  * The handler used for a varnode requiring allocation of multiple integers, where those integers
+  * correspond exactly to the variable's legs.
+  * <p>
++ * Each leg must fill its local, except the most-significant, whose local may be declared with
++ * that leg's narrower type. A variable that leaves bytes of its most-significant local to another
++ * variable needs the {@link ShiftedMpIntHandler} instead. See
++ * {@link #forParts(List, MpIntJitType, Varnode, int)}.
++ * <p>
+  * In this case, we can usually give the operators direct access to the underlying mp-int operand.
+  * We do need to be careful that we don't unintentionally permit the operator to use the variable's
+  * storage for intermediate values. Thus, we have some provision for saying each leg is read-only,
+@@ -112,14 +117,51 @@ public record AlignedMpIntHandler(List<JvmLocal<TInt, IntJitType>> legs, MpIntJi
+ 					.emit(Op::lshl)
+ 					.emit(Op::lor)
+ 					.emit(Opnd::convert, LongJitType.I8, to, ext);
++			case FloatJitType t -> em
++					.emit(this::genLoadToStack, gen, IntJitType.I4, Ext.ZERO)
++					.emit(Opnd::convert, IntJitType.I4, to, ext);
++			case DoubleJitType t -> em
++					.emit(this::genLoadToStack, gen, LongJitType.I8, Ext.ZERO)
++					.emit(Opnd::convert, LongJitType.I8, to, ext);
+ 			default -> throw new AssertionError();
+ 		};
+ 	}
+ 
++	/**
++	 * Get an operand for this variable whose most-significant leg is extended as the reader asks
++	 * <p>
++	 * When the variable's size is not a multiple of 4, its most-significant leg is narrower than
++	 * its JVM {@code int}, and writers do not keep the bits above the leg in any particular form.
++	 * Readers that widen the leg would see them, so the leg is first extended into a temporary.
++	 * 
++	 * @param <N> the incoming stack
++	 * @param em the emitter typed with the incoming stack
++	 * @param gen the code generator
++	 * @param from the operand to read, i.e., {@link #opnd()} or {@link #roOpnd()}
++	 * @param ext the kind of extension to apply
++	 * @param scope a scope for the temporary
++	 * @return the operand and the emitter typed with the incoming stack
++	 */
++	private <N extends Next> OpndEm<MpIntJitType, N> genExtendedOpnd(Emitter<N> em,
++			JitCodeGenerator<?> gen, MpIntLocalOpnd from, Ext ext, Scope scope) {
++		IntJitType topType = type.legTypesLE().getLast();
++		if (topType.size() == Integer.BYTES) {
++			return new OpndEm<>(from, em);
++		}
++		List<SimpleOpnd<TInt, IntJitType>> extLegs = new ArrayList<>(type.castLegsLE(from));
++		var top = em
++				.emit(legs.getLast()::genLoadToStack, gen, topType, ext)
++				.emit(Opnd::createInt, topType, "%s_top".formatted(from.name()), scope);
++		extLegs.set(extLegs.size() - 1, top.opnd());
++		return new OpndEm<>(MpIntLocalOpnd.of(type, "%s_ext".formatted(from.name()), extLegs),
++			top.em());
++	}
++
+ 	@Override
+ 	public <N extends Next> OpndEm<MpIntJitType, N> genLoadToOpnd(Emitter<N> em,
+ 			JitCodeGenerator<?> gen, MpIntJitType to, Ext ext, Scope scope) {
+-		return MpIntToMpInt.INSTANCE.convertOpndToOpnd(em, roOpnd, to, ext, scope);
++		var from = genExtendedOpnd(em, gen, roOpnd, ext, scope);
++		return MpIntToMpInt.INSTANCE.convertOpndToOpnd(from.em(), from.opnd(), to, ext, scope);
+ 	}
+ 
+ 	@Override
+@@ -143,7 +185,9 @@ public record AlignedMpIntHandler(List<JvmLocal<TInt, IntJitType>> legs, MpIntJi
+ 	@Override
+ 	public <N extends Next> Emitter<Ent<N, TRef<int[]>>> genLoadToArray(Emitter<N> em,
+ 			JitCodeGenerator<?> gen, MpIntJitType to, Ext ext, Scope scope, int slack) {
+-		return MpIntToMpInt.INSTANCE.convertOpndToArray(em, opnd, to, ext, scope, slack);
++		var from = genExtendedOpnd(em, gen, opnd, ext, scope);
++		return MpIntToMpInt.INSTANCE.convertOpndToArray(from.em(), from.opnd(), to, ext, scope,
++			slack);
+ 	}
+ 
+ 	@Override
+@@ -345,6 +389,12 @@ public record AlignedMpIntHandler(List<JvmLocal<TInt, IntJitType>> legs, MpIntJi
+ 						.emit(this::doGenStoreLongAndSign, gen, t, legs.get(0), legs.get(1), scope)
+ 						.emit(this::doGenSignFill, gen, legs.subList(2, legs.size()), scope);
+ 			};
++			case FloatJitType t -> em
++					.emit(Opnd::convert, from, IntJitType.I4, ext)
++					.emit(this::genStoreFromStack, gen, IntJitType.I4, ext, scope);
++			case DoubleJitType t -> em
++					.emit(Opnd::convert, from, LongJitType.I8, ext)
++					.emit(this::genStoreFromStack, gen, LongJitType.I8, ext, scope);
+ 			default -> throw new AssertionError();
+ 		};
+ 	}
+@@ -457,10 +507,29 @@ public record AlignedMpIntHandler(List<JvmLocal<TInt, IntJitType>> legs, MpIntJi
+ 			return new IntInIntHandler(subParts.getFirst(), subType, subVn, subShift);
+ 		}
+ 		MpIntJitType subType = MpIntJitType.forSize(subVn.getSize());
+-		if (subShift == 0) {
+-			return new AlignedMpIntHandler(subParts, subType, subVn);
++		return forParts(subParts, subType, subVn, subShift);
++	}
++
++	/**
++	 * Create the handler for a variable allocated in the given parts
++	 * <p>
++	 * The aligned handler applies only when the variable fills its parts exactly. Otherwise, some
++	 * bytes of its least- or most-significant part belong to another variable, and the shifted
++	 * handler, which keeps them, applies, even when the shift is 0.
++	 * 
++	 * @param parts the parts, in little-endian order
++	 * @param type the type of the variable
++	 * @param vn the variable's varnode
++	 * @param byteShift the number of bytes of the least-significant part below the variable
++	 * @return the handler
++	 */
++	public static VarHandler forParts(List<JvmLocal<TInt, IntJitType>> parts, MpIntJitType type,
++			Varnode vn, int byteShift) {
++		int partsSize = parts.stream().mapToInt(p -> p.vn().getSize()).sum();
++		if (byteShift == 0 && partsSize == type.size()) {
++			return new AlignedMpIntHandler(parts, type, vn);
+ 		}
+-		return new ShiftedMpIntHandler(subParts, subType, subVn, subShift);
++		return new ShiftedMpIntHandler(parts, type, vn, byteShift);
+ 	}
+ 
+ 	@Override
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntVarAlloc.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntVarAlloc.java
+index 3b54fe069d..43e135d330 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntVarAlloc.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntVarAlloc.java
+@@ -44,9 +44,19 @@ public record IntVarAlloc(JvmLocal<TInt, IntJitType> local, IntJitType type)
+ 		return genLoadLegToStackC1(em, gen, type, leg, ext);
+ 	}
+ 
++	/**
++	 * {@inheritDoc}
++	 * <p>
++	 * The local itself can serve as the least-significant leg only when this variable fills it.
++	 * Otherwise, the bits above the variable must not reach the operand, so the value is loaded
++	 * (and extended) onto the stack first.
++	 */
+ 	@Override
+ 	public <N extends Next> OpndEm<MpIntJitType, N> genLoadToOpnd(Emitter<N> em,
+ 			JitCodeGenerator<?> gen, MpIntJitType type, Ext ext, Scope scope) {
++		if (this.type.size() < Integer.BYTES || local.vn().getSize() < Integer.BYTES) {
++			return SimpleVarHandler.super.genLoadToOpnd(em, gen, type, ext, scope);
++		}
+ 		return IntToMpInt.INSTANCE.doConvert(em, local.opnd(), local.name(), type, ext, scope);
+ 	}
+ 
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/JvmLocal.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/JvmLocal.java
+index 304e6e88c1..68b7205a9d 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/JvmLocal.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/JvmLocal.java
+@@ -16,7 +16,7 @@
+ package ghidra.pcode.emu.jit.alloc;
+ 
+ import ghidra.pcode.emu.jit.JitBytesPcodeExecutorState;
+-import ghidra.pcode.emu.jit.analysis.JitType.SimpleJitType;
++import ghidra.pcode.emu.jit.analysis.JitType.*;
+ import ghidra.pcode.emu.jit.gen.JitCodeGenerator;
+ import ghidra.pcode.emu.jit.gen.opnd.Opnd;
+ import ghidra.pcode.emu.jit.gen.opnd.Opnd.Ext;
+@@ -104,8 +104,30 @@ public record JvmLocal<T extends BPrim<?>, JT extends SimpleJitType<T, JT>>(Loca
+ 		return VarGen.genVarnodeInit(em, gen, vn);
+ 	}
+ 
++	/**
++	 * Get the p-code type of the varnode this local holds
++	 * <p>
++	 * This may be narrower than {@link #type()}, e.g., when a JVM {@code int} holds a 1-byte
++	 * varnode.
++	 * 
++	 * @return the type
++	 */
++	@SuppressWarnings("unchecked")
++	private JT vnType() {
++		return switch (type) {
++			case IntJitType t -> (JT) IntJitType.forSize(vn.getSize());
++			case LongJitType t -> (JT) LongJitType.forSize(vn.getSize());
++			default -> type;
++		};
++	}
++
+ 	/**
+ 	 * Emit bytecode to load this local's value onto the JVM stack as the given type
++	 * <p>
++	 * Writers do not keep the bits of the local above its varnode in any particular form: an
++	 * arithmetic result may leave a carry there, and a narrowing store leaves whichever extension
++	 * its writer asked for. So, the value is first extended from the varnode's size as this reader
++	 * asks, and only then converted to the desired type.
+ 	 * 
+ 	 * @param <TT> the desired JVM type
+ 	 * @param <TJT> the desired p-code type
+@@ -119,9 +141,13 @@ public record JvmLocal<T extends BPrim<?>, JT extends SimpleJitType<T, JT>>(Loca
+ 	public <TT extends BPrim<?>, TJT extends SimpleJitType<TT, TJT>, N extends Next>
+ 			Emitter<Ent<N, TT>>
+ 			genLoadToStack(Emitter<N> em, JitCodeGenerator<?> gen, TJT type, Ext ext) {
++		@SuppressWarnings("unchecked")
++		JT whole = (JT) this.type.ext();
++		JT vnType = vnType();
+ 		return em
+ 				.emit(opnd::read)
+-				.emit(Opnd::convert, this.type, type, ext);
++				.emit(Opnd::convert, whole, vnType, ext)
++				.emit(Opnd::convert, vnType, type, ext);
+ 	}
+ 
+ 	/**
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/ShiftedMpIntHandler.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/ShiftedMpIntHandler.java
+index 2f020e2d51..a6d75c7d06 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/ShiftedMpIntHandler.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/ShiftedMpIntHandler.java
+@@ -34,6 +34,10 @@ import ghidra.program.model.pcode.Varnode;
+  * The handler used for a varnode requiring allocation of multiple integers, where those integers
+  * <em>do not</em> align to the variable's legs.
+  * <p>
++ * This includes the case where {@code byteShift} is 0, but the variable does not fill its
++ * most-significant part, e.g., the lower 10 bytes of a 16-byte register allocated in four
++ * {@code int}s. The upper bytes of that part belong to another variable, so they must be kept.
++ * <p>
+  * The below diagram is an example shifted allocation, whose {@code byteShift} value is 3, and whose
+  * varnode size is 11 (admittedly pathological, but made to illustrate a complicated example).
+  * 
+@@ -70,7 +74,7 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 
+ 	@SuppressWarnings("javadoc")
+ 	public ShiftedMpIntHandler {
+-		assert byteShift > 0 && byteShift < 4;
++		assert byteShift >= 0 && byteShift < 4;
+ 		assert parts.size() > 1;
+ 	}
+ 
+@@ -110,8 +114,12 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 	 */
+ 	private <N1 extends Next, N0 extends Ent<N1, TInt>> Emitter<Ent<N1, TInt>>
+ 			doGenLoadOrIntLeft(Emitter<N0> em, JitCodeGenerator<?> gen, int i, Ext ext) {
+-		if (i >= parts.size()) {
+-			// TODO: This may require attention to ext
++		if (i >= parts.size() || byteShift == 0) {
++			/**
++			 * Without a shift, the leg is all in the one part. (Shifting the next part left by 32
++			 * would leave it unshifted, as the JVM takes the shift amount mod 32.) Any bytes above
++			 * the variable are dropped by the caller's conversion from I4 to the leg's type.
++			 */
+ 			return Misc.cast1(em);
+ 		}
+ 		return em
+@@ -206,23 +214,36 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 			Emitter<Ent<N, TT>>
+ 			genLoadToStack(Emitter<N> em, JitCodeGenerator<?> gen, TJT type, Ext ext) {
+ 		return switch (type) {
++			/**
++			 * The conversions below are all from the full I4 or I8, so they extend from the
++			 * requested size. (A conversion from the type the shift leaves would be a no-op when
++			 * that is the requested type, and the zeros shifted in would stand for a sign.) The
++			 * parts are loaded zero-extended into longs, so that one part's extension cannot reach
++			 * the next part's bits when they are or-ed together.
++			 */
+ 			case IntJitType t when t.size() + byteShift <= Integer.BYTES -> em
+ 					// We know at most 4 bytes (1 part) are involved
+ 					.emit(this::doGenLoadIntRight, gen, 0, ext)
+-					.emit(Opnd::convert, IntJitType.forSize(Integer.BYTES - byteShift), type, ext);
++					.emit(Opnd::convert, IntJitType.I4, type, ext);
+ 			case IntJitType t -> em
+ 					.emit(this::doGenLoadIntRight, gen, 0, ext)
+ 					.emit(this::doGenLoadOrIntLeft, gen, 1, ext)
+ 					.emit(Opnd::convert, IntJitType.I4, type, ext);
+ 			case LongJitType t when t.size() + byteShift <= Long.BYTES -> em
+ 					// We know at most 8 bytes (2 parts) are involved
+-					.emit(this::doGenLoadLongRight, gen, 0, ext)
+-					.emit(this::doGenLoadOrLongMiddle, gen, 1, ext)
+-					.emit(Opnd::convert, LongJitType.forSize(Long.BYTES - byteShift), type, ext);
++					.emit(this::doGenLoadLongRight, gen, 0, Ext.ZERO)
++					.emit(this::doGenLoadOrLongMiddle, gen, 1, Ext.ZERO)
++					.emit(Opnd::convert, LongJitType.I8, type, ext);
+ 			case LongJitType t -> em
+-					.emit(this::doGenLoadLongRight, gen, 0, ext)
+-					.emit(this::doGenLoadOrLongMiddle, gen, 1, ext)
+-					.emit(this::doGenLoadOrLongLeft, gen, 2, ext)
++					.emit(this::doGenLoadLongRight, gen, 0, Ext.ZERO)
++					.emit(this::doGenLoadOrLongMiddle, gen, 1, Ext.ZERO)
++					.emit(this::doGenLoadOrLongLeft, gen, 2, Ext.ZERO)
++					.emit(Opnd::convert, LongJitType.I8, type, ext);
++			case FloatJitType t -> em
++					.emit(this::genLoadToStack, gen, IntJitType.I4, Ext.ZERO)
++					.emit(Opnd::convert, IntJitType.I4, type, ext);
++			case DoubleJitType t -> em
++					.emit(this::genLoadToStack, gen, LongJitType.I8, Ext.ZERO)
+ 					.emit(Opnd::convert, LongJitType.I8, type, ext);
+ 			default -> throw new AssertionError();
+ 		};
+@@ -334,27 +355,55 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 	@Override
+ 	public <N extends Next> Emitter<Ent<N, TInt>> genLoadToBool(Emitter<N> em,
+ 			JitCodeGenerator<?> gen) {
+-		int maskRight = -1 << bitShift();
+ 		var result = em
+-				.emit(Op::iload, parts.get(0).local())
+-				.emit(Op::ldc__i, maskRight)
+-				.emit(Op::iand);
+-		for (int i = 0; i < parts.size(); i++) {
+-			int bytesLeft = type.size() - byteShift - i * Integer.SIZE;
+-			var twoInts = result
+-					.emit(Op::iload, parts.get(i).local());
+-			if (bytesLeft < Integer.SIZE) {
+-				int maskLeft = -1 >>> (Integer.SIZE - bytesLeft);
+-				twoInts = twoInts
+-						.emit(Op::ldc__i, maskLeft)
+-						.emit(Op::iand);
+-			}
+-			result = twoInts
++				.emit(this::doGenLoadPartMasked, 0);
++		for (int i = 1; i < parts.size(); i++) {
++			result = result
++					.emit(this::doGenLoadPartMasked, i)
+ 					.emit(Op::ior);
+ 		}
+ 		return result.emit(Opnd::intToBool);
+ 	}
+ 
++	/**
++	 * Compute the mask of the bits in the given part that belong to this variable
++	 * 
++	 * @param i the index of the part, 0 being the least significant
++	 * @return the mask
++	 */
++	private int partMask(int i) {
++		int mask = -1;
++		if (i == 0) {
++			mask &= -1 << bitShift();
++		}
++		// bytes we'd exceed to the left
++		int bytesToRight = Integer.BYTES * (i + 1) - type.size() - byteShift;
++		if (bytesToRight > 0) {
++			mask &= -1 >>> (bytesToRight * Byte.SIZE);
++		}
++		assert mask != 0;
++		return mask;
++	}
++
++	/**
++	 * Emit bytecode to load the bits of the given part that belong to this variable
++	 * 
++	 * @param <N> the incoming stack
++	 * @param em the emitter typed with the incoming stack
++	 * @param i the index of the part, 0 being the least significant
++	 * @return the emitter typed with the resulting stack, i.e., having pushed the masked part
++	 */
++	private <N extends Next> Emitter<Ent<N, TInt>> doGenLoadPartMasked(Emitter<N> em, int i) {
++		int mask = partMask(i);
++		var loaded = em
++				.emit(Op::iload, parts.get(i).local());
++		return mask == -1
++				? loaded
++				: loaded
++						.emit(Op::ldc__i, mask)
++						.emit(Op::iand);
++	}
++
+ 	/**
+ 	 * Emit bytecode to store from the stack into a given part
+ 	 * <p>
+@@ -370,18 +419,8 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 	 */
+ 	private <N1 extends Next, N0 extends Ent<N1, TInt>> Emitter<N1> doGenStoreInt(Emitter<N0> em,
+ 			int i) {
+-		int bitShift = byteShift * Byte.SIZE;
+-		int mask = -1;
+-		if (i == 0) {
+-			mask &= -1 << bitShift;
+-		}
+-		// bytes we'd exceed to the left
+-		int bytesToRight = Integer.BYTES * (i + 1) - type.size() - byteShift;
+-		if (bytesToRight > 0) {
+-			mask &= -1 >>> (bytesToRight * Byte.SIZE);
+-		}
++		int mask = partMask(i);
+ 		JvmLocal<TInt, IntJitType> part = parts.get(i);
+-		assert mask != 0;
+ 		return mask == -1
+ 				? em
+ 						.emit(Op::istore, part.local())
+@@ -440,13 +479,34 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 						.emit(Op::l2i)
+ 						.emit(this::doGenStoreInt, parts.size() - 1);
+ 			}
++			case FloatJitType t -> em
++					.emit(Opnd::convert, from, IntJitType.I4, ext)
++					.emit(this::genStoreFromStack, gen, IntJitType.I4, ext, scope);
++			case DoubleJitType t -> em
++					.emit(Opnd::convert, from, LongJitType.I8, ext)
++					.emit(this::genStoreFromStack, gen, LongJitType.I8, ext, scope);
+ 			default -> throw new AssertionError();
+ 		};
+ 	}
+ 
++	/**
++	 * Choose the extension for positioning a leg of a source value
++	 * 
++	 * @param legCount the number of legs in the source value
++	 * @param i the index of the leg, 0 being the least significant
++	 * @param ext the kind of extension requested for the whole value
++	 * @return {@code ext} for the most-significant leg, {@link Ext#ZERO} for the others
++	 */
++	private static Ext legExt(int legCount, int i, Ext ext) {
++		return i == legCount - 1 ? ext : Ext.ZERO;
++	}
++
+ 	/**
+ 	 * Emit bytecode to load a leg from the source operand and position it within a long on the
+ 	 * stack.
++	 * <p>
++	 * Only the source's most-significant leg may be extended by {@code ext}. Each other leg must be
++	 * zero-extended, because the bits above it are or-ed with the next leg.
+ 	 * 
+ 	 * @param <N> the incoming stack
+ 	 * @param em the emitter typed with the incoming stack
+@@ -459,6 +519,7 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 			SimpleOpnd<TInt, IntJitType> leg, int bitShift, Ext ext) {
+ 		return em
+ 				.emit(leg::read)
++				.emit(Opnd::convertIntToInt, IntJitType.I4, leg.type(), ext)
+ 				.emit(Opnd::convert, leg.type(), LongJitType.I8, ext)
+ 				.emit(Op::ldc__i, bitShift)
+ 				.emit(Op::lshl);
+@@ -488,7 +549,8 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 				? emStored
+ 						.emit(Op::ldc__i, Integer.SIZE)
+ 						.emit(Op::lushr)
+-						.emit(this::positionOpndLeg, fromLegs.get(i + 1), bitShift, ext)
++						.emit(this::positionOpndLeg, fromLegs.get(i + 1), bitShift,
++							legExt(fromLegs.size(), i + 1, ext))
+ 						.emit(Op::lor)
+ 				: emStored
+ 						.emit(Op::ldc__i, Integer.SIZE)
+@@ -508,7 +570,8 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 			Opnd<MpIntJitType> opnd, Ext ext, Scope scope) {
+ 		List<SimpleOpnd<TInt, IntJitType>> fromLegs = opnd.type().castLegsLE(opnd);
+ 		int bitShift = byteShift * Byte.SIZE;
+-		var emConvPos = em.emit(this::positionOpndLeg, fromLegs.get(0), bitShift, ext);
++		var emConvPos = em.emit(this::positionOpndLeg, fromLegs.get(0), bitShift,
++			legExt(fromLegs.size(), 0, ext));
+ 		for (int i = 0; i < parts.size() - 1; i++) {
+ 			emConvPos =
+ 				emConvPos.emit(this::storePartAndPositionNextOpndLeg, fromLegs, i, bitShift, ext);
+@@ -525,17 +588,19 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 	 * @param <N> the incoming stack
+ 	 * @param em the emitter typed with the incoming stack
+ 	 * @param arr a handle to the local holding the source array reference
++	 * @param i the index of the leg being loaded, 0 being the least significant
+ 	 * @param legType the type of the leg being loaded
+ 	 * @param bitShift the number of bits to shift left
+ 	 * @param ext the kind of extension to apply
+ 	 * @return the emitter typed with the resulting stack, i.e., having pushed the long
+ 	 */
+ 	private <N extends Next> Emitter<Ent<N, TLong>> positionArrLeg(Emitter<N> em,
+-			Local<TRef<int[]>> arr, IntJitType legType, int bitShift, Ext ext) {
++			Local<TRef<int[]>> arr, int i, IntJitType legType, int bitShift, Ext ext) {
+ 		return em
+ 				.emit(Op::aload, arr)
+-				.emit(Op::ldc__i, 0)
++				.emit(Op::ldc__i, i)
+ 				.emit(Op::iaload)
++				.emit(Opnd::convertIntToInt, IntJitType.I4, legType, ext)
+ 				.emit(Opnd::convert, legType, LongJitType.I8, ext)
+ 				.emit(Op::ldc__i, bitShift)
+ 				.emit(Op::lshl);
+@@ -566,7 +631,8 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 				? emStored
+ 						.emit(Op::ldc__i, Integer.SIZE)
+ 						.emit(Op::lushr)
+-						.emit(this::positionArrLeg, arr, fromLegTypes.get(i + 1), bitShift, ext)
++						.emit(this::positionArrLeg, arr, i + 1, fromLegTypes.get(i + 1), bitShift,
++							legExt(fromLegTypes.size(), i + 1, ext))
+ 						.emit(Op::lor)
+ 				: emStored
+ 						.emit(Op::ldc__i, Integer.SIZE)
+@@ -585,10 +651,11 @@ public record ShiftedMpIntHandler(List<JvmLocal<TInt, IntJitType>> parts, MpIntJ
+ 		try (SubScope ss = scope.sub()) {
+ 			Local<TRef<int[]>> arr = ss.decl(Types.T_INT_ARR, "temp_arr");
+ 			List<IntJitType> fromLegTypes = from.legTypesLE();
+-			int bitShift = byteShift + Byte.SIZE;
++			int bitShift = byteShift * Byte.SIZE;
+ 			var emConvPos = em
+ 					.emit(Op::astore, arr)
+-					.emit(this::positionArrLeg, arr, fromLegTypes.get(0), bitShift, ext);
++					.emit(this::positionArrLeg, arr, 0, fromLegTypes.get(0), bitShift,
++						legExt(fromLegTypes.size(), 0, ext));
+ 			for (int i = 0; i < parts.size() - 1; i++) {
+ 				emConvPos = emConvPos.emit(this::storePartAndPositionNextArrLeg, arr, fromLegTypes,
+ 					i, bitShift, ext);
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitAllocationModel.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitAllocationModel.java
+index fe70384259..58b1374467 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitAllocationModel.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitAllocationModel.java
+@@ -30,6 +30,7 @@ import ghidra.pcode.emu.jit.gen.util.Local;
+ import ghidra.pcode.emu.jit.gen.util.Scope;
+ import ghidra.pcode.emu.jit.gen.util.Types.BPrim;
+ import ghidra.pcode.emu.jit.gen.util.Types.TInt;
++import ghidra.pcode.emu.jit.op.JitSubPieceOp;
+ import ghidra.pcode.emu.jit.var.*;
+ import ghidra.program.model.address.*;
+ import ghidra.program.model.lang.*;
+@@ -291,12 +292,30 @@ public class JitAllocationModel {
+ 	 *           type model, but perhaps that's more work than it's worth. I would have to
+ 	 *           communicate all votes, not just the winner....
+ 	 */
+-	record TypeContest(Map<JitType, Integer> map) {
++	static final class TypeContest {
++		private final Map<JitType, Integer> map = new HashMap<>();
++		private final int size;
++		private boolean integral;
++
+ 		/**
+ 		 * Start a new contest
++		 * 
++		 * @param size the size in bytes of the varnode whose type is contested
+ 		 */
+-		public TypeContest() {
+-			this(new HashMap<>());
++		public TypeContest(int size) {
++			this.size = size;
++		}
++
++		/**
++		 * Require an integral winner
++		 * <p>
++		 * The handlers that read part of a local, i.e., a part varnode or the input of a subpiece,
++		 * shift and mask the local's bits. They exist only for integral locals, so a varnode that
++		 * is read in part must be allocated as an integer, even if float uses outvote it. Its
++		 * float uses then convert the raw bits, as they do whenever an integer wins.
++		 */
++		public void requireIntegral() {
++			integral = true;
+ 		}
+ 
+ 		/**
+@@ -314,6 +333,9 @@ public class JitAllocationModel {
+ 		 * @return the winning type
+ 		 */
+ 		public JitType winner() {
++			if (integral) {
++				return JitTypeBehavior.INTEGER.type(size).ext();
++			}
+ 			int max = map.values().stream().max(Integer::compare).get();
+ 			return map.entrySet()
+ 					.stream()
+@@ -346,13 +368,13 @@ public class JitAllocationModel {
+ 	}
+ 
+ 	private int computeByteShift(Varnode part, Varnode first, Varnode last) {
+-		Varnode coalesced = vsm.getCoalesced(part);
+-		if (coalesced.equals(part)) {
+-			/**
+-			 * We could shift, but there's no point since there's no interplay with other varnodes.
+-			 */
+-			return 0;
+-		}
++		/**
++		 * NOTE: This applies even when the part is the whole coalesced varnode. The legs of a
++		 * multi-precision variable are whole ints, so they may extend past the varnode's last byte.
++		 * On a big-endian machine, those extra bytes are the least significant in the legs, so the
++		 * varnode is shifted within them. Births, retirements, and the handlers of sub-varnodes
++		 * all address the legs by their true offsets, so this handler must agree with them.
++		 */
+ 		return (int) switch (endian) {
+ 			case BIG -> maxAddr(last).subtract(maxAddr(part));
+ 			case LITTLE -> part.getAddress().subtract(first.getAddress());
+@@ -423,9 +445,7 @@ public class JitAllocationModel {
+ 		if (endian == Endian.BIG) {
+ 			Collections.reverse(parts);
+ 		}
+-		return byteShift == 0
+-				? new AlignedMpIntHandler(parts, mpType, vn)
+-				: new ShiftedMpIntHandler(parts, mpType, vn, byteShift);
++		return AlignedMpIntHandler.forParts(parts, mpType, vn, byteShift);
+ 	}
+ 
+ 	/**
+@@ -473,12 +493,16 @@ public class JitAllocationModel {
+ 				Varnode vn = vv.varnode();
+ 				Varnode coalesced = vsm.getCoalesced(vn);
+ 				TypeContest tc =
+-					typeContests.computeIfAbsent(coalesced, _ -> new TypeContest());
++					typeContests.computeIfAbsent(coalesced, c -> new TypeContest(c.getSize()));
+ 				if (vn.equals(coalesced)) {
+ 					tc.vote(tm.typeOf(v));
++					if (v.uses().stream().anyMatch(u -> u.op() instanceof JitSubPieceOp)) {
++						tc.requireIntegral();
++					}
+ 				}
+ 				else {
+ 					tc.vote(JitTypeBehavior.INTEGER.type(coalesced.getSize()));
++					tc.requireIntegral();
+ 				}
+ 			}
+ 		}
+@@ -503,8 +527,16 @@ public class JitAllocationModel {
+ 					locals.put(entry.getKey().getAddress(), local);
+ 				}
+ 				case MpIntJitType t -> {
+-					for (JvmLocal<?, ?> leg : declareLocals(scope, t.legTypesBE(), desc.name(),
+-						desc)) {
++					/**
++					 * The legs are declared in order of address, so the narrow most-significant
++					 * leg (if any) goes first on a big-endian machine, but last on a little-endian
++					 * one.
++					 */
++					List<IntJitType> legTypes = switch (endian) {
++						case BIG -> t.legTypesBE();
++						case LITTLE -> t.legTypesLE();
++					};
++					for (JvmLocal<?, ?> leg : declareLocals(scope, legTypes, desc.name(), desc)) {
+ 						locals.put(leg.vn().getAddress(), leg);
+ 					}
+ 				}
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/LoadOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/LoadOpGen.java
+index aff629a9db..9782b6d8cd 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/LoadOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/LoadOpGen.java
+@@ -161,7 +161,7 @@ public enum LoadOpGen implements OpGen<JitLoadOp> {
+ 			genRunConvDouble(Emitter<N0> em, Endian endian, DoubleJitType type) {
+ 		return em
+ 				.emit(this::genRunConvLong, endian, LongJitType.I8)
+-				.emit(LongToDouble.INSTANCE::convertStackToStack, LongJitType.I4, type, Ext.ZERO);
++				.emit(LongToDouble.INSTANCE::convertStackToStack, LongJitType.I8, type, Ext.ZERO);
+ 	}
+ 
+ 	/**
+@@ -185,15 +185,16 @@ public enum LoadOpGen implements OpGen<JitLoadOp> {
+ 
+ 		List<SimpleOpnd<TInt, IntJitType>> legs = new ArrayList<>();
+ 		List<IntJitType> legTypes = type.legTypesLE();
+-		int off = 0;
++		// The least-significant leg is last in big-endian order
++		int off = type.size();
+ 		for (IntJitType lt : legTypes) {
++			off -= lt.size();
+ 			var leg = emStored
+ 					.emit(Op::aload, arr)
+ 					.emit(this::genRunConvMpIntLeg, IntAccessGen.BE, off, lt)
+ 					.emit(Opnd::createInt, lt, "%s_off%d".formatted(name, off), scope);
+ 			emStored = leg.em();
+ 			legs.add(leg.opnd());
+-			off += lt.size();
+ 		}
+ 		return new OpndEm<>(MpIntLocalOpnd.of(type, name, legs), emStored);
+ 	}
+@@ -219,15 +220,16 @@ public enum LoadOpGen implements OpGen<JitLoadOp> {
+ 
+ 		List<SimpleOpnd<TInt, IntJitType>> legs = new ArrayList<>();
+ 		List<IntJitType> legTypes = type.legTypesLE();
+-		int off = type.size();
++		// The least-significant leg is first in little-endian order
++		int off = 0;
+ 		for (IntJitType lt : legTypes) {
+-			off -= lt.size();
+ 			var leg = emStored
+ 					.emit(Op::aload, arr)
+ 					.emit(this::genRunConvMpIntLeg, IntAccessGen.LE, off, lt)
+ 					.emit(Opnd::createInt, lt, "%s_off%d".formatted(name, off), scope);
+ 			emStored = leg.em();
+ 			legs.add(leg.opnd());
++			off += lt.size();
+ 		}
+ 		return new OpndEm<>(MpIntLocalOpnd.of(type, name, legs), emStored);
+ 	}
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+index 67ad203bae..930f1ef9f9 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+@@ -258,6 +258,24 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 				List.of(ev("r0", "0xda")))));
+ 	}
+ 
++	@Test
++	public void testLoadDoubleOpGen() throws Exception {
++		/**
++		 * A load whose output is used as a double must convert all eight bytes of it
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				temp:8 = *:8 r1;
++				r0 = temp f+ temp;
++				"""),
++			List.of(
++				new Case("only", """
++						r1 = 0x1000;
++						*:8 0x1000:8 = 0x%x;
++						""".formatted(Double.doubleToRawLongBits(Math.PI)),
++					List.of(
++						ev("r0", 2 * Math.PI)))));
++	}
++
+ 	@Test
+ 	public void testToyOneBlockHasFallthroughExit() throws Exception {
+ 		Translation tr = translateToy(0x00400000, """
+@@ -494,6 +512,44 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r0", "0x0011223344556677")))));
+ 	}
+ 
++	@Test
++	public void testMpIntLoadStoreParts() throws Exception {
++		/**
++		 * The legs of an mp-int loaded from or stored to memory are in the language's byte order,
++		 * and so are the offsets of the parts read from it.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				temp:10 = *:10 r1;
++				r0 = temp(2);
++				r3 = zext(temp:2);
++				r4 = temp:8;
++				*:10 r2 = temp;
++				r5 = *:8 r2;
++				r6 = zext(*:2 (r2 + 8));
++				"""),
++			List.of(
++				new Case("only", """
++						r1 = 0x1000;
++						r2 = 0x2000;
++						*:8 0x1000:8 = 0x0011223344556677;
++						*:8 0x1008:8 = 0x8899aabbccddeeff;
++						""",
++					switch (getEndian()) {
++						case BIG -> List.of(
++							ev("r0", "0x0011223344556677"),
++							ev("r3", "0x8899"),
++							ev("r4", "0x2233445566778899"),
++							ev("r5", "0x0011223344556677"),
++							ev("r6", "0x8899"));
++						case LITTLE -> List.of(
++							ev("r0", "0xeeff001122334455"),
++							ev("r3", "0x6677"),
++							ev("r4", "0x0011223344556677"),
++							ev("r5", "0x0011223344556677"),
++							ev("r6", "0xeeff"));
++					})));
++	}
++
+ 	@Test
+ 	public void testLongOffcutLoad() throws Exception {
+ 		runEquivalenceTest(translateSleigh(getLanguageID(), """
+@@ -4053,6 +4109,74 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r6", "0xfffedcba98f65432")))));
+ 	}
+ 
++	@Test
++	public void testIntAddNarrowTempOpGen() throws Exception {
++		/**
++		 * A temporary narrower than an int does not keep the carry out of its own size, whether
++		 * it is tested by a branch or extended.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				temp1:1 = r1:1 + r2:1;
++				r0 = zext(temp1);
++				r3 = sext(temp1);
++				temp2:2 = r1:2 + r2:2;
++				temp3:9 = zext(temp2);
++				r4 = temp3(1);
++				temp4:9 = sext(temp2);
++				r5 = temp4(1);
++				r6 = 0xbeef;
++				if (temp1) goto <skip>;
++				r6 = 0xdead;
++				<skip>
++				"""),
++			List.of(
++				new Case("wrap", """
++						r1 = 0xff80; r2 = 0x0180;
++						""",
++					List.of(
++						ev("r0", "0"),
++						ev("r3", "0"),
++						ev("r4", "0x01"),
++						ev("r5", "0x01"),
++						ev("r6", "0xdead"))),
++				new Case("sign", """
++						r1 = 0x8040; r2 = 0x0040;
++						""",
++					List.of(
++						ev("r0", "0x80"),
++						ev("r3", "0xffffffffffffff80"),
++						ev("r4", "0x80"),
++						ev("r5", "0xffffffffffffff80"),
++						ev("r6", "0xbeef")))));
++	}
++
++	@Test
++	public void testFloatVarSubPieces() throws Exception {
++		/**
++		 * Pieces of a variable that is also used as a float or a double are pieces of its bits
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				temp1:2 = r1l(1);
++				r0 = zext(temp1);
++				r1l = r1l f/ r1l;
++				r2 = r2 f+ r3;
++				r4 = zext(r2[8,8]);
++				r5 = r2 f* r2;
++				"""),
++			List.of(
++				new Case("only", """
++						r1 = 0x40400000;
++						r2 = 0x3ff199999999999a;
++						r3 = 0x400199999999999a;
++						""",
++					List.of(
++						ev("r0", "0x4000"),
++						ev("r1", "0x3f800000"),
++						ev("r2", "0x400a666666666667"),
++						ev("r4", "0x66"),
++						ev("r5", "0x4025c7ae147ae149")))));
++	}
++
+ 	@Test
+ 	public void testFloatAsOffset() throws Exception {
+ 		int fDot5 = Float.floatToRawIntBits(0.5f);
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
+index a2f7259f48..5b314f805b 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
+@@ -18,6 +18,7 @@ package ghidra.pcode.emu.jit.gen;
+ import static org.junit.Assert.assertEquals;
+ 
+ import java.math.BigInteger;
++import java.util.List;
+ import java.util.Map;
+ 
+ import org.junit.Test;
+@@ -58,4 +59,147 @@ public class X86JitCodeGeneratorTest extends AbstractJitCodeGeneratorTest {
+ 				""".formatted(LONG_CONST), Map.of());
+ 		tr.runDecodeErr(0x0dedbeef);
+ 	}
++
++	@Test
++	public void testX86PartsOfMpIntRegisters() throws Exception {
++		/**
++		 * Byte-aligned pieces of the 16-byte XMM registers are offcut parts of multi-precision
++		 * variables. Each is read or written at its byte shift, leaving the other bytes alone.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				XMM2[0,80] = XMM0[0,80];
++				XMM3[0,80] = -XMM0[0,80];
++				XMM4[0,80] = ~XMM0[0,80];
++				XMM5[0,80] = zext(RAX:2);
++				XMM6[8,80] = sext(XMM1[0,32]);
++				XMM7[24,80] = sext(XMM6[8,80]);
++				"""),
++			List.of(
++				new Case("only", """
++						XMM0[0,64] = 0x8899aabbccddeeff; XMM0[64,64] = 0x0011223344556677;
++						XMM1[0,64] = 0x78695a4bbc2d1e0f; XMM1[64,64] = 0xf0e1d2c3b4a59687;
++						RAX = 0xfedcba9876543210;
++						XMM2[0,64] = 0xa5a5a5a5a5a5a5a5; XMM2[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM3[0,64] = 0xa5a5a5a5a5a5a5a5; XMM3[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM4[0,64] = 0xa5a5a5a5a5a5a5a5; XMM4[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM5[0,64] = 0xa5a5a5a5a5a5a5a5; XMM5[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM6[0,64] = 0xa5a5a5a5a5a5a5a5; XMM6[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM7[0,64] = 0xa5a5a5a5a5a5a5a5; XMM7[64,64] = 0xa5a5a5a5a5a5a5a5;
++						""",
++					List.of(
++						ev("XMM2", "0xa5a5a5a5a5a566778899aabbccddeeff"),
++						ev("XMM3", "0xa5a5a5a5a5a599887766554433221101"),
++						ev("XMM4", "0xa5a5a5a5a5a599887766554433221100"),
++						ev("XMM5", "0xa5a5a5a5a5a500000000000000003210"),
++						ev("XMM6", "0xa5a5a5a5a5ffffffffffffbc2d1e0fa5"),
++						ev("XMM7", "0xa5a5a5ffffffffffffbc2d1e0fa5a5a5")))));
++	}
++
++	@Test
++	public void testX86ShiftsOfMpIntParts() throws Exception {
++		/**
++		 * Shifts of offcut parts of the XMM registers, by a variable amount and by constant
++		 * amounts, one of which is at least the width
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				XMM2[0,112] = XMM1[8,112] << RDX[0,8];
++				XMM3[24,72] = XMM0[40,72] << 0x5a800000:4;
++				XMM4[24,72] = XMM0[40,72] << 3:4;
++				"""),
++			List.of(
++				new Case("byte", """
++						XMM0[0,64] = 0x8899aabbccddeeff; XMM0[64,64] = 0x0011223344556677;
++						XMM1[0,64] = 0x78695a4bbc2d1e0f; XMM1[64,64] = 0xf0e1d2c3b4a59687;
++						RDX = 0x8;
++						XMM2[0,64] = 0xa5a5a5a5a5a5a5a5; XMM2[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM3[0,64] = 0xa5a5a5a5a5a5a5a5; XMM3[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM4[0,64] = 0xa5a5a5a5a5a5a5a5; XMM4[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM5[0,64] = 0xa5a5a5a5a5a5a5a5; XMM5[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM6[0,64] = 0xa5a5a5a5a5a5a5a5; XMM6[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM7[0,64] = 0xa5a5a5a5a5a5a5a5; XMM7[64,64] = 0xa5a5a5a5a5a5a5a5;
++						""",
++					List.of(
++						ev("XMM2", "0xa5a5d2c3b4a5968778695a4bbc2d1e00"),
++						ev("XMM3", "0xa5a5a5a5000000000000000000a5a5a5"),
++						ev("XMM4", "0xa5a5a5a5119a22ab33bc44cd50a5a5a5"))),
++				new Case("beyond", """
++						XMM0[0,64] = 0x8899aabbccddeeff; XMM0[64,64] = 0x0011223344556677;
++						XMM1[0,64] = 0x78695a4bbc2d1e0f; XMM1[64,64] = 0xf0e1d2c3b4a59687;
++						RDX = 0x90;
++						XMM2[0,64] = 0xa5a5a5a5a5a5a5a5; XMM2[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM3[0,64] = 0xa5a5a5a5a5a5a5a5; XMM3[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM4[0,64] = 0xa5a5a5a5a5a5a5a5; XMM4[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM5[0,64] = 0xa5a5a5a5a5a5a5a5; XMM5[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM6[0,64] = 0xa5a5a5a5a5a5a5a5; XMM6[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM7[0,64] = 0xa5a5a5a5a5a5a5a5; XMM7[64,64] = 0xa5a5a5a5a5a5a5a5;
++						""",
++					List.of(
++						ev("XMM2", "0xa5a50000000000000000000000000000"),
++						ev("XMM3", "0xa5a5a5a5000000000000000000a5a5a5"),
++						ev("XMM4", "0xa5a5a5a5119a22ab33bc44cd50a5a5a5")))));
++	}
++
++	@Test
++	public void testX86LoadStoreOfMpIntParts() throws Exception {
++		/**
++		 * Ten-byte loads and stores, between memory and offcut parts of the XMM registers
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				XMM2[0,80] = *:10 RSI;
++				local t1:10 = *:10 RSI;
++				XMM3[0,80] = -t1;
++				*:10 RDI = *:10 RSI;
++				*:10 (RDI + 0x30) = -XMM0[0,80];
++				RAX = *:8 RDI;
++				RCX = zext(*:2 (RDI + 8));
++				RDX = *:8 (RDI + 0x30);
++				RBX = zext(*:2 (RDI + 0x38));
++				"""),
++			List.of(
++				new Case("only", """
++						XMM0[0,64] = 0x8899aabbccddeeff; XMM0[64,64] = 0x0011223344556677;
++						RSI = 0x100019;
++						RDI = 0x100000;
++						*:8 0x100018:8 = 0x0123456789abcdef;
++						*:8 0x100020:8 = 0xfedcba9876543210;
++						*:8 0x100028:8 = 0x1122334455667788;
++						XMM2[0,64] = 0xa5a5a5a5a5a5a5a5; XMM2[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM3[0,64] = 0xa5a5a5a5a5a5a5a5; XMM3[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM4[0,64] = 0xa5a5a5a5a5a5a5a5; XMM4[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM5[0,64] = 0xa5a5a5a5a5a5a5a5; XMM5[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM6[0,64] = 0xa5a5a5a5a5a5a5a5; XMM6[64,64] = 0xa5a5a5a5a5a5a5a5;
++						XMM7[0,64] = 0xa5a5a5a5a5a5a5a5; XMM7[64,64] = 0xa5a5a5a5a5a5a5a5;
++						""",
++					List.of(
++						ev("XMM2", "0xa5a5a5a5a5a55432100123456789abcd"),
++						ev("XMM3", "0xa5a5a5a5a5a5abcdeffedcba98765433"),
++						ev("RAX", "0x100123456789abcd"),
++						ev("RCX", "0x5432"),
++						ev("RDX", "0x7766554433221101"),
++						ev("RBX", "0x9988")))));
++	}
++
++	@Test
++	public void testX86TenByteExtensions() throws Exception {
++		/**
++		 * A ten-byte temporary extended into the whole of an XMM register
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				local t1:10 = sext(RAX);
++				XMM0 = zext(t1);
++				XMM1 = sext(t1);
++				local t2:10 = t1 + t1;
++				XMM2 = zext(t2);
++				XMM3 = sext(t2);
++				"""),
++			List.of(
++				new Case("only", """
++						RAX = 0xfedcba9876543210;
++						""",
++					List.of(
++						ev("XMM0", "0x000000000000fffffedcba9876543210"),
++						ev("XMM1", "0xfffffffffffffffffedcba9876543210"),
++						ev("XMM2", "0x000000000000fffffdb97530eca86420"),
++						ev("XMM3", "0xfffffffffffffffffdb97530eca86420")))));
++	}
+ }
+-- 
+2.43.0
+

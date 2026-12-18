@@ -1,0 +1,282 @@
+From ac0e6178fcbcd051522ac48ce9f24d00f79b5630 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 23:13:06 +0000
+Subject: [PATCH 1/6] JIT: extend narrow parts, constants and wide signed
+ compares as asked
+
+Three places where the JIT held a value narrower than its JVM primitive
+without the extension its reader asked for:
+
+- A part of a register that the passage also uses whole was shifted out
+  of the register's local and converted to the reader's type without
+  dropping the local's bytes above the part. That conversion masks or
+  sign-extends only when it narrows, so a reader as wide as the local
+  kept those bytes, and no sign extension was made: zext(r1:1) kept
+  bytes of r1 above its low byte. (IntInIntHandler, IntInLongHandler,
+  LongInLongHandler)
+- A constant was loaded zero-extended, whatever extension its reader
+  asked for, so a signed comparison, division or remainder took a
+  negative 1-, 2-, 3-, 5-, 6- or 7-byte constant for a positive one.
+  (ConstValGen)
+- A signed comparison of 5 to 8 bytes read its operands zero-extended,
+  so a negative operand compared as a large positive one.
+  (IntPredBinOpGen)
+
+Tests: testPartsOfVariablesUsedWhole, testNarrowConstantsInSignedOps and
+testSignedCompareOf5To7Bytes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../pcode/emu/jit/alloc/IntInIntHandler.java  |   2 +
+ .../pcode/emu/jit/alloc/IntInLongHandler.java |   2 +
+ .../emu/jit/alloc/LongInLongHandler.java      |   2 +
+ .../pcode/emu/jit/gen/op/IntPredBinOpGen.java |   4 +-
+ .../pcode/emu/jit/gen/var/ConstValGen.java    |  44 ++++++-
+ .../gen/AbstractToyJitCodeGeneratorTest.java  | 112 ++++++++++++++++++
+ 6 files changed, 162 insertions(+), 4 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntInIntHandler.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntInIntHandler.java
+index c4d4370db4..a26ed5311d 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntInIntHandler.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntInIntHandler.java
+@@ -57,6 +57,8 @@ public record IntInIntHandler(JvmLocal<TInt, IntJitType> local, IntJitType type,
+ 				.emit(Op::iload, local.local())
+ 				.emit(Op::ldc__i, bitShift())
+ 				.emit(Op::iushr)
++				// drop the bytes of the local above this part before any widening
++				.emit(Opnd::convert, IntJitType.I4, this.type, ext)
+ 				.emit(Opnd::convert, this.type, type, ext);
+ 	}
+ 
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntInLongHandler.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntInLongHandler.java
+index 00a24d13ec..8b12d39af7 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntInLongHandler.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/IntInLongHandler.java
+@@ -58,6 +58,8 @@ public record IntInLongHandler(JvmLocal<TLong, LongJitType> local, IntJitType ty
+ 				.emit(Op::ldc__i, bitShift())
+ 				.emit(Op::lushr)
+ 				.emit(Op::l2i)
++				// drop the bytes of the local above this part before any widening
++				.emit(Opnd::convert, IntJitType.I4, this.type, ext)
+ 				.emit(Opnd::convert, this.type, type, ext);
+ 	}
+ 
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/LongInLongHandler.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/LongInLongHandler.java
+index c1398d7274..3588e6e563 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/LongInLongHandler.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/LongInLongHandler.java
+@@ -57,6 +57,8 @@ public record LongInLongHandler(JvmLocal<TLong, LongJitType> local, LongJitType
+ 				.emit(Op::lload, local.local())
+ 				.emit(Op::ldc__i, bitShift())
+ 				.emit(Op::lushr)
++				// drop the bytes of the local above this part before any widening
++				.emit(Opnd::convert, LongJitType.I8, this.type, ext)
+ 				.emit(Opnd::convert, this.type, type, ext);
+ 	}
+ 
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntPredBinOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntPredBinOpGen.java
+index e8461e40c0..f94d230217 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntPredBinOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/IntPredBinOpGen.java
+@@ -179,8 +179,8 @@ public interface IntPredBinOpGen<T extends JitBinOp> extends BinOpGen<T> {
+ 					.emit(this::opForInt, t)
+ 					.emit(gen::genWriteFromStack, localThis, op.out(), t, Ext.ZERO, scope);
+ 			case LongJitType t -> em
+-					.emit(gen::genReadToStack, localThis, op.l(), t, Ext.ZERO)
+-					.emit(gen::genReadToStack, localThis, op.r(), t, Ext.ZERO)
++					.emit(gen::genReadToStack, localThis, op.l(), t, ext())
++					.emit(gen::genReadToStack, localThis, op.r(), t, rExt())
+ 					.emit(this::opForLong, t)
+ 					.emit(gen::genWriteFromStack, localThis, op.out(), IntJitType.I4, Ext.ZERO,
+ 						scope);
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/var/ConstValGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/var/ConstValGen.java
+index a7e4c5fe92..076af6fdf9 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/var/ConstValGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/var/ConstValGen.java
+@@ -41,6 +41,46 @@ public enum ConstValGen implements ValGen<JitConstVal> {
+ 	/** Singleton */
+ 	GEN;
+ 
++	/**
++	 * Get a constant as an {@code int} of the given type, extended as its reader asks
++	 * <p>
++	 * A value narrower than its JVM primitive is held with the bits above it extended as its
++	 * reader asks, as {@link Opnd#convert} leaves them. A constant must be read the same way, or
++	 * a reader that asks for {@link Ext#SIGN}, e.g., a signed comparison or division, sees a
++	 * negative constant as positive.
++	 * 
++	 * @param v the constant
++	 * @param type the type to read it as
++	 * @param ext the kind of extension to apply
++	 * @return the value
++	 */
++	static int intValue(JitConstVal v, IntJitType type, Ext ext) {
++		int value = v.value().intValue();
++		int shamt = Integer.SIZE - Math.min(v.size(), type.size()) * Byte.SIZE;
++		return switch (ext) {
++			case ZERO -> value << shamt >>> shamt;
++			case SIGN -> value << shamt >> shamt;
++		};
++	}
++
++	/**
++	 * Get a constant as a {@code long} of the given type, extended as its reader asks
++	 * 
++	 * @param v the constant
++	 * @param type the type to read it as
++	 * @param ext the kind of extension to apply
++	 * @return the value
++	 * @see #intValue(JitConstVal, IntJitType, Ext)
++	 */
++	static long longValue(JitConstVal v, LongJitType type, Ext ext) {
++		long value = v.value().longValue();
++		int shamt = Long.SIZE - Math.min(v.size(), type.size()) * Byte.SIZE;
++		return switch (ext) {
++			case ZERO -> value << shamt >>> shamt;
++			case SIGN -> value << shamt >> shamt;
++		};
++	}
++
+ 	@Override
+ 	public <THIS extends JitCompiledPassage, N extends Next> Emitter<N> genValInit(Emitter<N> em,
+ 			Local<TRef<THIS>> localThis, JitCodeGenerator<THIS> gen, JitConstVal v) {
+@@ -54,10 +94,10 @@ public enum ConstValGen implements ValGen<JitConstVal> {
+ 				Ext ext) {
+ 		return switch (type) {
+ 			case IntJitType t -> em
+-					.emit(Op::ldc__i, v.value().intValue())
++					.emit(Op::ldc__i, intValue(v, t, ext))
+ 					.emit(ValGen::castBack, type, t);
+ 			case LongJitType t -> em
+-					.emit(Op::ldc__l, v.value().longValue())
++					.emit(Op::ldc__l, longValue(v, t, ext))
+ 					.emit(ValGen::castBack, type, t);
+ 			case FloatJitType t -> em
+ 					.emit(Op::ldc__f, Float.intBitsToFloat(v.value().intValue()))
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+index 21f9829ba2..ef89640450 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+@@ -108,6 +108,118 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 			new Case("only", "", List.of(ev("r0", "0xffffffff12ffffff")))));
+ 	}
+ 
++	@Test
++	public void testPartsOfVariablesUsedWhole() throws Exception {
++		/**
++		 * A part of a variable the passage also uses whole is read out of the variable's local.
++		 * Read as a wider type, it must drop the local's bytes above it, or extend its sign, as
++		 * the reader asks. r1 is held in a long and r5l in an int.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				r0 = zext(r1:1);
++				r2 = sext(r1:2);
++				r3 = sext(r1:6);
++				r4l = zext(r5l:1);
++				r6l = sext(r5l:2);
++				r1 = r1 + 1;
++				r5l = r5l + 1;
++				"""),
++			List.of(
++				new Case("neg", """
++						r1 = 0xa15cf6582f4c8765;
++						r5l = 0xa15c8658;
++						""",
++					List.of(
++						ev("r0", "0x65"),
++						ev("r2", "0xffffffffffff8765"),
++						ev("r3", "0xfffff6582f4c8765"),
++						ev("r4l", "0x58"),
++						ev("r6l", "0xffff8658"),
++						ev("r1", "0xa15cf6582f4c8766"),
++						ev("r5l", "0xa15c8659"))),
++				new Case("pos", """
++						r1 = 0x1122334455667788;
++						r5l = 0x12345678;
++						""",
++					List.of(
++						ev("r0", "0x88"),
++						ev("r2", "0x7788"),
++						ev("r3", "0x334455667788"),
++						ev("r4l", "0x78"),
++						ev("r6l", "0x5678"),
++						ev("r1", "0x1122334455667789"),
++						ev("r5l", "0x12345679")))));
++	}
++
++	@Test
++	public void testNarrowConstantsInSignedOps() throws Exception {
++		/**
++		 * A constant narrower than its JVM type, read by a signed operation, must be sign
++		 * extended: each constant here is negative.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				r0 = zext(r1:2 s< 0x8f5a:2);
++				r2 = zext(r1:2 s/ 0xfffe:2);
++				r3 = zext(r1:2 s% 0xfff9:2);
++				r4 = zext(r1:3 s< 0x8f5a00:3);
++				local a:5 = sext(r1l);
++				r5 = zext(a s/ 0xfffffffffe:5);
++				r6 = zext(r1:1 s<= 0x80:1);
++				"""),
++			List.of(
++				new Case("pos", """
++						r1 = 0x1000;
++						""",
++					List.of(
++						ev("r0", "0"),
++						ev("r2", "0xf800"),
++						ev("r3", "1"),
++						ev("r4", "0"),
++						ev("r5", "0xfffffff800"),
++						ev("r6", "0"))),
++				new Case("neg", """
++						r1 = 0xffffffffffff8000;
++						""",
++					List.of(
++						ev("r0", "1"),
++						ev("r2", "0x4000"),
++						ev("r3", "0xffff"),
++						ev("r4", "0"),
++						ev("r5", "0x4000"),
++						ev("r6", "0")))));
++	}
++
++	@Test
++	public void testSignedCompareOf5To7Bytes() throws Exception {
++		/**
++		 * The operands of a signed comparison of 5 to 7 bytes must be read sign extended
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				local a:5 = sext(r1l);
++				local b:5 = zext(r1l);
++				r0 = zext(a s< b);
++				local c:6 = sext(r1l:2);
++				r2 = zext(c s<= 0:6);
++				local d:7 = sext(r1l);
++				r3 = zext(d s< 1:7);
++				"""),
++			List.of(
++				new Case("neg", """
++						r1l = 0xf234f0f0;
++						""",
++					List.of(
++						ev("r0", "1"),
++						ev("r2", "1"),
++						ev("r3", "1"))),
++				new Case("pos", """
++						r1l = 0x1000;
++						""",
++					List.of(
++						ev("r0", "0"),
++						ev("r2", "0"),
++						ev("r3", "0")))));
++	}
++
+ 	/**
+ 	 * NOTE: There's no case where it should generate code reading a byte out of a float local.
+ 	 * Instead, the coalescing should cause the local to be an int. It'll get converted to float
+-- 
+2.43.0
+

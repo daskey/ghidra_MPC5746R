@@ -456,16 +456,18 @@ decompiled, per image:
 | Functions with decompiler warnings | 94 | 91-97 |
 | Functions with `undefined` in their signature | 31 | 31 |
 | Functions with `extraout_` variables | 32 | 31-32 |
-| `undefinedN` in the C | 1,320 | 1,314-1,325 |
-| `DAT_` references in the C | 445 | 436-455 |
-| Pointer casts in the C | 4,312 | 4,112-4,448 |
-| Calls through `(code *)` casts | 31 | 31 |
-| Analysis time (2 CPUs) | 289 s | 270 s-309 s |
+| `undefinedN` in the C | 1,321 | 1,315-1,326 |
+| `DAT_` references in the C | 457 | 448-467 |
+| Pointer casts in the C | 4,319 | 4,119-4,455 |
+| Calls through `(code *)` casts | 30 | 30 |
+| Analysis time (2 CPUs) | 186 s | 172 s-201 s |
 
 Most decompiler warnings are about infinite loops (halt loops) and unreachable blocks the
 decompiler removes; the `extraout_` and `undefined` signatures are in hand-written
-startup and core self-test code. The data types step takes most of the analysis time,
-Decompiler Parameter ID about a fifth.
+startup and core self-test code. The steps scheduled after Decompiler Parameter ID
+(peripherals, functions and data types) take about three fifths of the analysis time,
+Decompiler Parameter ID about a sixth. Measured with Ghidra 12.3 DEV built from source
+(master at 795a611).
 
 ## Installation
 
@@ -480,6 +482,11 @@ Cloning this repository into `<Ghidra>/Ghidra/Extensions/` provides the language
 the analyzer, whose Java code the Gradle build compiles. Ghidra compiles the SLEIGH
 specification the first time the language is used. `version` in `extension.properties` is
 the Ghidra release whose PowerPC files are included.
+
+A program saved with an earlier version of the language (`version` in `ppc_32_e200.ldefs`)
+is upgraded when it opens: Ghidra asks first, and analyzeHeadless upgrades it without
+asking (and saves it unless `-readOnly` is given). The upgrade decodes every instruction
+again with the current SLEIGH files.
 
 ## Usage
 
@@ -499,12 +506,14 @@ the Ghidra release whose PowerPC files are included.
   instructions decode; the differences are below.
 - **LSP semantics:** 156,000 randomized single-instruction tests in Ghidra's p-code
   emulator (`PcodeEmulator`) against an independent Python model of the manual's
-  pseudo-RTL; all pass. See `tools/lsp_test`.
+  pseudo-RTL; all pass, and in the JIT emulator too with Ghidra's JIT corrected (see
+  [Emulation](#emulation)). See `tools/lsp_test`.
 - **VLE semantics:** 133,500 randomized single-instruction tests of 290 integer, CR,
   branch, load/store and EFPU2 instructions, all those the test images use except the
   opaque ones, in `PcodeEmulator` against an independent Python model of the Power ISA and,
   for the EFPU2, of the SPE Programming Environments Manual and EB689; all pass (Ghidra's
-  semantics failed 5,688 of an earlier 130,188). See `tools/vle_test`.
+  semantics failed 5,688 of an earlier 130,188), and in the JIT emulator too with Ghidra's JIT
+  corrected. See `tools/vle_test`.
 - **Register usage:** the parameters of the 3,336 functions of an AUTOSAR build with DWARF,
   compared with the ELF's DWARF locations at the function's
   entry: of the 3,403 parameters DWARF places in a register, the analysis has 3,216 in the
@@ -551,6 +560,18 @@ the Ghidra release whose PowerPC files are included.
   decorated storage, traps and system calls) are named p-code operations, which the
   decompiler shows as calls. What they do in Ghidra's p-code emulators is in
   [Emulation](#emulation).
+- `mtspr XER` sets SO, OV and CA from bits 32-34 of rS, and `mfspr XER` puts them in rD
+  with the rest of XER as last written. Ghidra keeps the three flags in registers of their
+  own, which the arithmetic reads and writes, and its constructors moved XER without them:
+  restoring XER restored no flags, and reading it after an overflow found SO and OV clear.
+- `mtmsr` puts rS in the whole MSR, as EREF defines it. Ghidra's follows the Power ISA's
+  server category: it keeps the old EE, ME, IS and DS and ORs the new EE, IS and DS into
+  them, so it could set EE but never clear it, and never changed ME.
+- The string instructions (`lswi`, `lswx`, `stswi`, `stswx`), which EIS leaves out, are
+  named p-code operations with no result: they load and store nothing. Ghidra gives `lswi`
+  and `stswi` as loads and stores (its `stswi` stores the whole of the last register, not
+  only the bytes of the string), and `lswx` and `stswx` as operations whose result is
+  written to rD or stored at rA + rB.
 - `se_bctr` and `se_bctrl` do not clear bit 0 of CTR.
 
 ## Emulation
@@ -591,14 +612,34 @@ With it:
   the largest numbers, with +0 equal to -0. Rounding is to nearest even, as after reset;
   SPEFSCR is neither read nor written.
 - A system call, `se_illegal`, `wait`, a trap whose condition holds, and the instructions
-  the e200z4 does not implement (TLB instructions, since the core has an MPU, and `lswx`
-  and `stswx`) stop the emulator with a software interrupt (`emu_swi`). Resuming continues
-  with the next instruction and the destination register unchanged. The emulator does not
-  take interrupts: SRR0, SRR1 and the MSR are left as they were.
+  the e200z4 does not implement (TLB instructions, since the core has an MPU, and the string
+  instructions) stop the emulator with a software interrupt (`emu_swi`) where the core takes
+  an interrupt, with no register or memory changed. The emulators do not take the interrupt:
+  SRR0, SRR1, ESR and the MSR are left as they were, and execution does not go on at the
+  handler (IVPR | IVORn). A userop cannot move the counter in Ghidra's emulators, since its
+  body runs in a frame of its own, and a branch in the SLEIGH would show the decompiler an
+  indirect jump at each of these instructions. In `PcodeEmulator`, resuming continues with
+  the next instruction, which the core never does. The JIT emulator stops with the counter on
+  the instruction, so resuming runs it again: set the counter past it, or to the handler, to
+  go on.
 
 The extension does not serve the older emulator behind `EmulatorHelper`, which Ghidra marks
 for removal: it reads no userop library, so it stops at the first of these operations.
-`tools/userop_test/` checks the library in `PcodeEmulator`.
+`tools/userop_test/` checks the library in `PcodeEmulator` and `JitPcodeEmulator`.
+
+### The JIT emulator
+
+Ghidra's `JitPcodeEmulator` translates p-code into JVM bytecode. The VLE, LSP and userop tests
+run in it too. On Ghidra built from source at 795a611 it gets some e200 instructions wrong
+where `PcodeEmulator` gets them right: 711 of the 142,954 VLE results (`e_cmph16i`, the sign
+and zero extension instructions, and `sthbrx` when rS is rB) and 1,996 of the 156,000 LSP tests (the
+halfword multiply-accumulates and many saturation tests). The cause is two faults in
+Ghidra's JIT, in how it extends values narrower than a JVM `int` or `long`. The same p-code is
+right in the interpreter, and the module's SLEIGH does not work around them.
+`tools/jit_check/` has six patches to Ghidra's source that correct them, together with the
+other faults that running random p-code in both emulators found in the JIT, each with tests in
+Ghidra's JIT test suite. Its script shows each fault in a line of e200 p-code. With the
+patches, the JIT's results are the interpreter's in all three tests.
 
 ## Maintenance
 
@@ -610,10 +651,22 @@ for removal: it reads no userop library, so it stops at the first of these opera
 | `tools/lsp_test/` | Emulator tests of the LSP semantics |
 | `tools/vle_test/` | Emulator tests of the VLE integer, branch, load/store and EFPU2 semantics |
 | `tools/userop_test/` | Emulator tests of the userop library (system and EFPU2 instructions) and the reservation |
+| `tools/jit_check/` | Checks of Ghidra's JIT emulator against its interpreter, and patches to Ghidra that correct the faults they show |
+| `tools/prototype_check/` | Count a saved program's instructions whose stored decoding a SLEIGH change leaves stale |
 
 The tools are not part of the extension zip. `E200ConstantPropagation.java` is derived from
 Ghidra's `PowerPCAddressAnalyzer.java`; when syncing, check that file for changes worth
 carrying over.
+
+Raise the minor version in `ppc_32_e200.ldefs` with any change to the SLEIGH files that can
+make an instruction take a different constructor, such as a new constructor more specific
+than one already there. A saved program keeps one prototype for each combination of
+constructors its instructions take and rebuilds it, when it opens, from the bytes of the
+first instruction that had it, so the rest of that group follow whichever constructor the
+first one now takes. Ghidra decodes each instruction again only when the version differs
+from the one the program was saved with. Version 1.9 is for the constructors of `mtmsr`,
+the moves to and from XER and the string instructions (`tools/prototype_check/` shows what
+1.8 left stale).
 
 ## Sources
 

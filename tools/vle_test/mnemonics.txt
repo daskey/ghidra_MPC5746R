@@ -1,8 +1,11 @@
 # Mnemonics tested: those in the test images whose semantics are not opaque (DCR, MPU,
 # decorated storage, MSR/interrupt control and barriers are left out), the record, carry
 # and overflow forms of the integer instructions they use, all forms of the conditional
-# branch, which the module corrects, and the other EFPU2 instructions whose results the
-# emulators compute as the hardware does.
+# branch, which the module corrects, the moves to and from the special registers the state
+# holds (XER, LR and CTR; mfspr of any other leaves rD undefined), and the other EFPU2
+# instructions whose results the emulators compute as the hardware does. The string
+# instructions are left out: the e200z4 does not implement them, and the emulators stop
+# on them (tools/userop_test checks that).
 add
 add.
 addc
@@ -13,10 +16,16 @@ adde
 adde.
 addeo
 addeo.
+addme
+addme.
+addmeo
+addmeo.
 addo
 addo.
 addze
 addze.
+addzeo
+addzeo.
 and
 and.
 andc
@@ -106,6 +115,7 @@ e_or2is
 e_ori
 e_ori.
 e_rlw
+e_rlw.
 e_rlwi
 e_rlwi.
 e_rlwimi
@@ -130,7 +140,9 @@ e_xori
 e_xori.
 efsabs
 efsadd
+efscfsf
 efscfsi
+efscfuf
 efscfui
 efscmpeq
 efscmpgt
@@ -151,6 +163,7 @@ efsnabs
 efsneg
 efsnmadd
 efsnmsub
+efssqrt
 efssub
 efststeq
 efststgt
@@ -164,6 +177,7 @@ extsh.
 iseleq
 iselgt
 isellt
+iselso
 lbcbx
 lbzux
 lbzx
@@ -173,13 +187,18 @@ lhbrx
 lhcbx
 lhzux
 lhzx
+lwarx
 lwbrx
 lwcbx
 lwzux
 lwzx
 mcrxr
 mfcr
+mfocrf
+mfspr
 mtcrf
+mtocrf
+mtspr
 mulhw
 mulhw.
 mulhwu
@@ -289,7 +308,15 @@ subfe
 subfe.
 subfeo
 subfeo.
+subfme
+subfme.
+subfmeo
+subfmeo.
 subfo
 subfo.
+subfze
+subfze.
+subfzeo
+subfzeo.
 xor
 xor.
