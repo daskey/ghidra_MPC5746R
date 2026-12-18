@@ -609,7 +609,7 @@ for removal: it reads no userop library, so it stops at the first of these opera
 | `tools/gen_lsp.py [--check]` | Generate `e200_lsp.sinc` from `tools/lsp_opcodes.txt` |
 | `tools/lsp_test/` | Emulator tests of the LSP semantics |
 | `tools/vle_test/` | Emulator tests of the VLE integer, branch, load/store and EFPU2 semantics |
-| `tools/userop_test/` | Emulator tests of the userop library and state modifier (system and EFPU2 instructions) |
+| `tools/userop_test/` | Emulator tests of the userop library (system and EFPU2 instructions) and the reservation |
 
 The tools are not part of the extension zip. `E200ConstantPropagation.java` is derived from
 Ghidra's `PowerPCAddressAnalyzer.java`; when syncing, check that file for changes worth
