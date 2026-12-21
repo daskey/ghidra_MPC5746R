@@ -72,6 +72,26 @@ public class RunJitChecks extends GhidraScript {
 		{ "float", "local d:8 = *:8 r6; local e:8 = d f+ d; r5 = e:4;" },
 		// A temporary narrower than an int
 		{ "narrow temporary", "local t:1 = r4:1 + 0xa8:1; r5 = 1; if (t) goto <a>; r5 = 2; <a>" },
+		// A store inside what is left of a value after a store to its last bytes
+		{ "partial write", "local x:8 = zext(r4) * 0x10001:8; x[0,8] = r5:1; x[24,8] = r6(3); " +
+			"r5 = x:4; r4 = x(4);" },
+		{ "partial write", "local x:8 = zext(r4) * 0x10001:8; x[0,16] = r5:2; x[24,8] = r6(3); " +
+			"r5 = x:4; r4 = x(4);" },
+		// A load or store in the register space at a fixed offset (r5 is at 0x14)
+		{ "fixed register", "r5 = r4 + r6; *[register]:2 0x14:4 = r4:2;" },
+		{ "fixed register", "r5 = r4 + r6; r4 = zext(*[register]:2 0x14:4);" },
+		// A variable from r2 to the top byte of r5, whose last leg runs over r5's low byte
+		{ "wide leg", "local x:13 = *[register]:13 0x8:4; *[register]:1 0x17:4 = 1:1; " +
+			"if (r4 s< 0) goto <a>; *[register]:4 0x12:4 = 0:4; <a>" },
+		// A load or store in the register space at a computed offset: r5, or r4 for some values
+		{ "computed register", "r5 = r4 + r6; local p:4 = ((r4 >> 2) & 4:4) + 0x10:4; " +
+			"r4 = *[register]:4 p;" },
+		{ "computed register", "r5 = r4 + r6; local p:4 = ((r4 >> 2) & 4:4) + 0x10:4; " +
+			"*[register]:4 p = r6;" },
+		{ "computed register", "r5 = 7; local p:4 = ((r4 >> 2) & 4:4) + 0x10:4; " +
+			"*[register]:4 p = r6; r4 = r5 + 1;" },
+		{ "computed register", "r5 = r4 + r6; local p:4 = ((r4 >> 2) & 4:4) + 0x10:4; " +
+			"r4 = *[register]:4 p; r5 = 0;" },
 	};
 
 	/** The values of r4 each case runs from */

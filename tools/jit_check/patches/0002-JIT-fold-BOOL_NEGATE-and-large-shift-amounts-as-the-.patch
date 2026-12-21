@@ -1,7 +1,7 @@
 From 5d8a13130278eabeef528c031013541274a16aa7 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 18 Dec 2026 23:07:57 +0000
-Subject: [PATCH 2/6] JIT: fold BOOL_NEGATE and large shift amounts as the
+Subject: [PATCH 02/10] JIT: fold BOOL_NEGATE and large shift amounts as the
  interpreter does
 
 The passage decoder folds constant p-code with FoldedArithmetic. Two of

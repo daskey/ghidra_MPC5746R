@@ -8,7 +8,7 @@ Ghidra's faults, not the module's: the same p-code gives the right results in `P
 the module's SLEIGH does not work around them.
 
 `patches/` corrects them in Ghidra's source, together with the other faults that running random
-p-code in both emulators found in the JIT. There are six patches, one commit each on 795a611, and
+p-code in both emulators found in the JIT. There are ten patches, one commit each on 795a611, and
 each adds tests to Ghidra's JIT test suite. `RunJitChecks.java` shows each fault in a line of e200
 p-code, run in both emulators.
 
@@ -130,6 +130,68 @@ Tests: `testLoadDoubleOpGen`, `testMpIntLoadStoreParts`, `testIntAddNarrowTempOp
 `testFloatVarSubPieces` in the Toy code generator tests; four tests of x86's parts of XMM
 registers in `X86JitCodeGeneratorTest`.
 
+### 7. A store inside what is left of a value
+
+`0007-JIT-a-store-inside-part-of-an-earlier-value-keeps-th.patch`
+
+The JIT notes which value last defined each byte of a register. A store inside one of these
+values splits it into what is left before the store and what is left after it. The part after the
+store got the wrong size, so it could run over a value stored later, or leave a gap. A read of the
+whole register then stopped at the overrunning part and didn't see the later value, so the JIT
+dropped the store of that value as unused. For example,
+`local x:8 = zext(r4) * 0x10001:8; x[0,8] = r5:1; x[24,8] = r6(3); r5 = x:4;` lost the byte from
+r5: from r4 = 0xa15c7658, r5 = 0x11111111 and r6 = 0x01000000, it gave r5 = 0x01b47658, where the
+interpreter gives 0x01b47611. In a 4-byte register the overrun hides nothing, so on the e200 this
+takes a wider value.
+
+Tests: `testStoreInsideRemainingPart` in the Toy code generator tests, and
+`testX86StoreInsideRemainingPart` in `X86JitCodeGeneratorTest`.
+
+### 8. Registers at a fixed offset
+
+`0008-JIT-a-register-load-or-store-at-a-fixed-offset-goes-.patch`
+
+P-code can load or store in the register space at an offset that is fixed once the instruction is
+decoded (`*[register]:4 regaddr`). PowerPC's `lswi` and `stswi`, AArch64's SIMD instructions by
+element and Dalvik do. The JIT's analysis took such an access as a read or write of the register
+there, but the generated code read or wrote the emulator's state directly, past the JVM locals that
+hold the registers. So a load missed a value that was still in a local, and a store was undone when
+the local was written back: after `r5 = r4 + r6; *[register]:2 0x14:4 = r4:2;` (r5 is at 0x14), r5
+kept the whole sum. The patch makes the access a copy from or to the register, as the interpreter
+does.
+
+Test: `testFixedRegisterLoadStore` in the Toy code generator tests.
+
+### 9. The last leg of a variable
+
+`0009-JIT-births-and-retirements-copy-only-a-variable-s-ow.patch`
+
+The JIT holds a variable wider than 8 bytes in 32-bit legs, and the last leg can run up to 3 bytes
+past the variable. Reading the variable into its legs, and writing it back, copied those bytes too,
+so writing it back could put an old value over a newer one that another variable had written there.
+For example, on x86, with 13 bytes of XMM1 read into one variable, a byte then stored at the top
+of XMM1, and 4 bytes stored inside the 13 on one path, the JIT lost the top byte on that path. The
+patch copies only the variable's own bytes, shifted into place on a big-endian target.
+
+Tests: `testRetireLegPastVariable` in the Toy code generator tests, and
+`testX86RetireLegPastVariable` in `X86JitCodeGeneratorTest`.
+
+### 10. Registers at a computed offset
+
+`0010-JIT-a-register-load-or-store-at-a-computed-offset.patch`
+
+A load or store in the register space at an offset computed at run time can reach any register.
+SPARC's register windows, SuperH's register bank, PA-RISC's choice of space register and PIC24's
+nested loop registers work this way. Such a load stopped the JIT ("Indirect non-memory access?").
+Such a store went to the emulator's state, past the JVM locals: a later read of the register
+missed it, and writing back the register's local undid it. Folding also kept using a constant it
+had for a register that the store changed. The patch writes every live variable back to the state
+before such an access and, after a store, reads them all in again, as the JIT does around a userop
+that can touch any register. A load counts as a use of every definition that it could read, and
+folding forgets the registers after a store.
+
+Test: `testComputedRegisterLoadStore` in the Toy code generator tests.
+
 ## What the faults change for the e200
 
 On Ghidra at 795a611, with the tests' arguments in their READMEs:
@@ -160,8 +222,10 @@ Signed operations on narrow constants:
 
 The totals were measured on runtimes with only the first fault corrected, then with the first
 two. The third fault changes no result, since no e200 instruction compares 5- to 7-byte values.
-Nor do the other patches: the only e200 values wider than 8 bytes are the 16-byte products of
-`e_mulli` and `e_mull2i.`, which the JIT multiplies correctly.
+Nor do the other patches. The only e200 values wider than 8 bytes are the 16-byte products of
+`e_mulli` and `e_mull2i.`, which the JIT multiplies correctly. And VLE code reaches registers only
+by name: only Book E instructions of the e200 language load or store in the register space, `lswi`
+and `stswi` at a fixed offset, and `mfsrin`, `mtsrin` and `mtsrdin` at a computed one.
 
 ## Not covered
 
@@ -194,7 +258,7 @@ python -c "open('blank.bin', 'wb').write(bytes(0x1000))"
 
 Each case runs from four values of r4. The script prints each run whose results differ between
 the emulators, with the exception if the JIT throws one, a count for each group of cases and a
-total, and it fails if any run differs. On Ghidra at 795a611, 94 of the 120 runs differ:
+total, and it fails if any run differs. On Ghidra at 795a611, 128 of the 156 runs differ:
 
 | Group | Patch | Runs that differ |
 |---|---|---|
@@ -206,8 +270,13 @@ total, and it fails if any run differs. On Ghidra at 795a611, 94 of the 120 runs
 | wide | 4 | 17 of 20 |
 | float | 5, and 6 for the load | 16 of 24 |
 | narrow temporary | 6 | 1 of 4 |
+| partial write | 7 | 8 of 8 |
+| fixed register | 8 | 8 of 8 |
+| wide leg | 9, and 8 for the access | 4 of 4 |
+| computed register | 10 | 14 of 16 |
 
-With the patches, none differ.
+With the patches, none differ. Each group agrees from the last of its patches on: with only the
+first six, 34 runs differ, then 26, 15, 14 and 0 as each of the others is added.
 
 ## Applying the patches
 
@@ -223,5 +292,5 @@ gradle buildGhidra
 `git apply` takes them too, in the same order. Then install the extension into the new build.
 The patches change only the JIT's classes in `Ghidra/Framework/Emulation`, and add tests to
 `Ghidra/Framework/Emulation/src/test` and `Ghidra/Test/IntegrationTest/src/test.slow`. The JIT's
-tests in those two pass after each patch: with all six, 769 run (16 ignored, as at 795a611) and
+tests in those two pass after each patch: with all ten, 787 run (16 ignored, as at 795a611) and
 none fail.

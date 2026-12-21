@@ -1,0 +1,313 @@
+From 4fad2c8179a3dfa33ad106aae5043e3c35b1beed Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 00:11:19 +0000
+Subject: [PATCH 09/10] JIT: births and retirements copy only a variable's own
+ bytes
+
+The legs of a multi-precision local are whole ints, declared from the
+start of its coalesced variable, so the last leg may extend up to three
+bytes past the variable's end. Births and retirements copied whole
+legs, so they also read and wrote those bytes. When the bytes belonged
+to another variable, retired separately, the later retirement wrote
+back the stale bytes the leg was born with. For example, with x:13 =
+XMM1[0,104] read, the top byte of XMM1 written, and XMM1[80,32] then
+written on one path, the JIT lost the top byte on that path.
+
+A leg extending past its variable is now born from and retired to only
+the variable's bytes, shifted into place on a big-endian target.
+
+Tests: testRetireLegPastVariable; in X86JitCodeGeneratorTest,
+testX86RetireLegPastVariable.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../ghidra/pcode/emu/jit/alloc/JvmLocal.java  | 97 +++++++++++++++++--
+ .../emu/jit/analysis/JitAllocationModel.java  |  5 +-
+ .../ghidra/pcode/emu/jit/gen/var/VarGen.java  |  4 +-
+ .../gen/AbstractToyJitCodeGeneratorTest.java  | 44 +++++++++
+ .../emu/jit/gen/X86JitCodeGeneratorTest.java  | 30 ++++++
+ 5 files changed, 166 insertions(+), 14 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/JvmLocal.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/JvmLocal.java
+index 68b7205a9d..793695f8ae 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/JvmLocal.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/alloc/JvmLocal.java
+@@ -26,6 +26,7 @@ import ghidra.pcode.emu.jit.gen.util.*;
+ import ghidra.pcode.emu.jit.gen.util.Emitter.Ent;
+ import ghidra.pcode.emu.jit.gen.util.Emitter.Next;
+ import ghidra.pcode.emu.jit.gen.util.Types.BPrim;
++import ghidra.pcode.emu.jit.gen.util.Types.TInt;
+ import ghidra.pcode.emu.jit.gen.util.Types.TRef;
+ import ghidra.pcode.emu.jit.gen.var.VarGen;
+ import ghidra.pcode.exec.PcodeExecutorState;
+@@ -172,25 +173,83 @@ public record JvmLocal<T extends BPrim<?>, JT extends SimpleJitType<T, JT>>(Loca
+ 				.emit(opnd::writeDirect);
+ 	}
+ 
++	/**
++	 * Count the bytes of this local's varnode that lie within the given variable
++	 * <p>
++	 * The legs of a multi-precision local are whole ints, declared from the start of its variable,
++	 * so the last leg may extend past the variable's last byte. Those bytes are not the variable's:
++	 * they may belong to another variable, which is born and retired by itself, or to none. So, a
++	 * birth or retirement must not touch them.
++	 * 
++	 * @param whole the (coalesced) variable this local helps hold
++	 * @return the number of this local's bytes, starting at its first, to copy from or to the state
++	 */
++	private int bytesWithin(Varnode whole) {
++		if (!(type instanceof IntJitType) || vn.getSpace() != whole.getSpace() ||
++			vn.getOffset() < whole.getOffset()) {
++			return vn.getSize();
++		}
++		long over = (vn.getOffset() + vn.getSize()) - (whole.getOffset() + whole.getSize());
++		if (over <= 0 || over >= vn.getSize()) {
++			return vn.getSize();
++		}
++		return vn.getSize() - (int) over;
++	}
++
++	/**
++	 * Get the number of bits the bytes of a leg's leading part are shifted by within the leg
++	 * <p>
++	 * The leg holds its bytes as they are in the state: on a big-endian machine, the bytes at the
++	 * start of the leg are the most significant; on a little-endian one, the least.
++	 * 
++	 * @param gen the code generator
++	 * @param keep the number of bytes in the part, starting at the leg's first
++	 * @return the shift in bits
++	 */
++	private int partShift(JitCodeGenerator<?> gen, int keep) {
++		return switch (gen.getAnalysisContext().getEndian()) {
++			case BIG -> (vn.getSize() - keep) * Byte.SIZE;
++			case LITTLE -> 0;
++		};
++	}
++
+ 	/**
+ 	 * Emit bytecode to bring this varnode into scope.
+ 	 * 
+ 	 * <p>
+ 	 * This will copy the value from the {@link JitBytesPcodeExecutorState state} into the local
+-	 * variable.
++	 * variable. Only the bytes within the given (coalesced) variable are copied. Where the local
++	 * extends past the variable, the rest of it is cleared, since no reader of the variable takes
++	 * those bits.
+ 	 * 
+ 	 * @param <THIS> the type of the compiled passage
+ 	 * @param <N> the incoming stack
+ 	 * @param em the emitter typed with the incoming stack
+ 	 * @param localThis a handle to the local holding the {@code this} reference
+ 	 * @param gen the code generator
++	 * @param whole the (coalesced) variable being born, of which this local holds all or part
+ 	 * @return the emitter typed with the incoming stack
+ 	 */
+ 	public <THIS extends JitCompiledPassage, N extends Next> Emitter<N> genBirthCode(Emitter<N> em,
+-			Local<TRef<THIS>> localThis, JitCodeGenerator<THIS> gen) {
+-		return em
+-				.emit(VarGen::genReadValDirectToStack, localThis, gen, type, vn)
+-				.emit(opnd::writeDirect);
++			Local<TRef<THIS>> localThis, JitCodeGenerator<THIS> gen, Varnode whole) {
++		int keep = bytesWithin(whole);
++		if (keep == vn.getSize()) {
++			return em
++					.emit(VarGen::genReadValDirectToStack, localThis, gen, type, vn)
++					.emit(opnd::writeDirect);
++		}
++		JvmLocal<TInt, IntJitType> leg = castOf(IntJitType.I4);
++		Varnode part = new Varnode(vn.getAddress(), keep);
++		var emPart = em
++				.emit(VarGen::genReadValDirectToStack, localThis, gen, IntJitType.I4, part);
++		int shift = partShift(gen, keep);
++		if (shift != 0) {
++			emPart = emPart
++					.emit(Op::ldc__i, shift)
++					.emit(Op::ishl);
++		}
++		return emPart
++				.emit(leg.opnd()::writeDirect);
+ 	}
+ 
+ 	/**
+@@ -198,20 +257,38 @@ public record JvmLocal<T extends BPrim<?>, JT extends SimpleJitType<T, JT>>(Loca
+ 	 * 
+ 	 * <p>
+ 	 * This will copy the value from the local variable into the {@link JitBytesPcodeExecutorState
+-	 * state}.
++	 * state}. Only the bytes within the given (coalesced) variable are copied. Where the local
++	 * extends past the variable, the bytes of the state past it are left as they are: they belong
++	 * to another variable, if any, which is retired by itself.
+ 	 * 
+ 	 * @param <THIS> the type of the compiled passage
+ 	 * @param <N> the incoming stack
+ 	 * @param em the emitter typed with the incoming stack
+ 	 * @param localThis a handle to the local holding the {@code this} reference
+ 	 * @param gen the code generator
++	 * @param whole the (coalesced) variable being retired, of which this local holds all or part
+ 	 * @return the emitter typed with the incoming stack
+ 	 */
+ 	public <THIS extends JitCompiledPassage, N extends Next> Emitter<N> genRetireCode(Emitter<N> em,
+-			Local<TRef<THIS>> localThis, JitCodeGenerator<THIS> gen) {
+-		return em
+-				.emit(opnd::read)
+-				.emit(VarGen::genWriteValDirectFromStack, localThis, gen, type, vn);
++			Local<TRef<THIS>> localThis, JitCodeGenerator<THIS> gen, Varnode whole) {
++		int keep = bytesWithin(whole);
++		if (keep == vn.getSize()) {
++			return em
++					.emit(opnd::read)
++					.emit(VarGen::genWriteValDirectFromStack, localThis, gen, type, vn);
++		}
++		JvmLocal<TInt, IntJitType> leg = castOf(IntJitType.I4);
++		Varnode part = new Varnode(vn.getAddress(), keep);
++		var emPart = em
++				.emit(leg.opnd()::read);
++		int shift = partShift(gen, keep);
++		if (shift != 0) {
++			emPart = emPart
++					.emit(Op::ldc__i, shift)
++					.emit(Op::iushr);
++		}
++		return emPart
++				.emit(VarGen::genWriteValDirectFromStack, localThis, gen, IntJitType.I4, part);
+ 	}
+ 
+ 	/**
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitAllocationModel.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitAllocationModel.java
+index 58b1374467..592b422c78 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitAllocationModel.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitAllocationModel.java
+@@ -372,8 +372,9 @@ public class JitAllocationModel {
+ 		 * NOTE: This applies even when the part is the whole coalesced varnode. The legs of a
+ 		 * multi-precision variable are whole ints, so they may extend past the varnode's last byte.
+ 		 * On a big-endian machine, those extra bytes are the least significant in the legs, so the
+-		 * varnode is shifted within them. Births, retirements, and the handlers of sub-varnodes
+-		 * all address the legs by their true offsets, so this handler must agree with them.
++		 * varnode is shifted within them. Births and retirements (which copy only the variable's
++		 * own bytes) and the handlers of sub-varnodes all address the legs by their true offsets,
++		 * so this handler must agree with them.
+ 		 */
+ 		return (int) switch (endian) {
+ 			case BIG -> maxAddr(last).subtract(maxAddr(part));
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/var/VarGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/var/VarGen.java
+index daf35ffc0b..bd14ed3202 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/var/VarGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/var/VarGen.java
+@@ -202,7 +202,7 @@ public interface VarGen<V extends JitVar> extends ValGen<V> {
+ 			Local<TRef<THIS>> localThis, JitCodeGenerator<THIS> gen, Set<Varnode> toBirth) {
+ 		for (Varnode vn : toBirth) {
+ 			for (JvmLocal<?, ?> local : gen.getAllocationModel().localsForVn(vn)) {
+-				em = local.genBirthCode(em, localThis, gen);
++				em = local.genBirthCode(em, localThis, gen, vn);
+ 			}
+ 		}
+ 		return em;
+@@ -224,7 +224,7 @@ public interface VarGen<V extends JitVar> extends ValGen<V> {
+ 			Local<TRef<THIS>> localThis, JitCodeGenerator<THIS> gen, Set<Varnode> toRetire) {
+ 		for (Varnode vn : toRetire) {
+ 			for (JvmLocal<?, ?> local : gen.getAllocationModel().localsForVn(vn)) {
+-				em = local.genRetireCode(em, localThis, gen);
++				em = local.genRetireCode(em, localThis, gen, vn);
+ 			}
+ 		}
+ 		return em;
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+index d90e6920a6..99c04dba36 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+@@ -160,6 +160,50 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r5", "0xef11")))));
+ 	}
+ 
++	@Test
++	public void testRetireLegPastVariable() throws Exception {
++		/**
++		 * The 14 bytes from r0 to the 6th byte of r1 are one variable, held in four int legs, the
++		 * last of which extends over the last 2 bytes of r1. The last byte of r1 is a variable by
++		 * itself, retired when leaving the first block. Retiring the 14 bytes after that must not
++		 * write back the stale byte the last leg was born with.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				local x:13 = *[register]:13 0x1000:2;
++				*[register]:1 0x100f:2 = 1:1;
++				if (r2 == 0) goto <L1>;
++				*[register]:4 0x100a:2 = 0:4;
++				<L1>
++				"""),
++			List.of(
++				new Case("write", """
++						r0 = 0x0011223344556677;
++						r1 = 0x8899aabbccddeeff;
++						r2 = 1;
++						""",
++					switch (getEndian()) {
++						case BIG -> List.of(
++							ev("r0", "0x0011223344556677"),
++							ev("r1", "0x889900000000ee01"));
++						case LITTLE -> List.of(
++							ev("r0", "0x0011223344556677"),
++							ev("r1", "0x019900000000eeff"));
++					}),
++				new Case("skip", """
++						r0 = 0x0011223344556677;
++						r1 = 0x8899aabbccddeeff;
++						r2 = 0;
++						""",
++					switch (getEndian()) {
++						case BIG -> List.of(
++							ev("r0", "0x0011223344556677"),
++							ev("r1", "0x8899aabbccddee01"));
++						case LITTLE -> List.of(
++							ev("r0", "0x0011223344556677"),
++							ev("r1", "0x0199aabbccddeeff"));
++					})));
++	}
++
+ 	@Test
+ 	public void testPartsOfVariablesUsedWhole() throws Exception {
+ 		/**
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
+index a686613126..5bb2100902 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
+@@ -116,6 +116,36 @@ public class X86JitCodeGeneratorTest extends AbstractJitCodeGeneratorTest {
+ 						ev("XMM0", "0x76543210445566ef8899aabbccddeeff")))));
+ 	}
+ 
++	@Test
++	public void testX86RetireLegPastVariable() throws Exception {
++		/**
++		 * The low 14 bytes of XMM1 are one variable, held in four int legs, the last of which
++		 * extends over the top 2 bytes. The top byte is a variable by itself, retired when leaving
++		 * the first block. Retiring the 14 bytes after that must not write back the stale byte the
++		 * last leg was born with.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				local x:13 = XMM1[0,104];
++				XMM1[120,8] = 1:1;
++				if (RAX == 0) goto <L1>;
++				XMM1[80,32] = 0:4;
++				<L1>
++				"""),
++			List.of(
++				new Case("write", """
++						XMM1[0,64] = 0x8899aabbccddeeff; XMM1[64,64] = 0x0011223344556677;
++						RAX = 1;
++						""",
++					List.of(
++						ev("XMM1", "0x01110000000066778899aabbccddeeff"))),
++				new Case("skip", """
++						XMM1[0,64] = 0x8899aabbccddeeff; XMM1[64,64] = 0x0011223344556677;
++						RAX = 0;
++						""",
++					List.of(
++						ev("XMM1", "0x01112233445566778899aabbccddeeff")))));
++	}
++
+ 	@Test
+ 	public void testX86ShiftsOfMpIntParts() throws Exception {
+ 		/**
+-- 
+2.43.0
+

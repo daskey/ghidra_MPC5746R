@@ -1,0 +1,431 @@
+From 79823850c7fbc8fd47a2251d6d8d36f1601cf507 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 00:26:07 +0000
+Subject: [PATCH 10/10] JIT: a register load or store at a computed offset
+
+The passage keeps registers and uniques in JVM locals, but a LOAD or
+STORE in the register or unique space at an offset computed at run
+time may access any of them. Such a load stopped the analysis with
+"Indirect non-memory access?". Such a store wrote the state behind the
+locals: a later read of the register missed it, and the retirement of
+the register's local undid it. Constant folding also kept what it knew
+of the registers past such a store. Languages compute register offsets
+for register windows and banks, e.g., SPARC, SuperH, PA-RISC and PIC24.
+
+As for a userop invoked with the Standard strategy, the live variables
+are now retired before such a load or store and, after a store, birthed
+again. The load captures the data flow state, so the op-use model keeps
+the definitions it may read. Constant folding forgets the space after
+such a store.
+
+Test: testComputedRegisterLoadStore.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../emu/jit/analysis/JitDataFlowExecutor.java | 27 ++++++++-
+ .../emu/jit/analysis/JitDataFlowModel.java    |  5 +-
+ .../pcode/emu/jit/analysis/JitOpUseModel.java | 31 +++++++++-
+ .../pcode/emu/jit/folding/FoldedState.java    | 11 +++-
+ .../pcode/emu/jit/gen/op/LoadOpGen.java       | 18 +++++-
+ .../pcode/emu/jit/gen/op/StoreOpGen.java      | 26 +++++++--
+ .../ghidra/pcode/emu/jit/op/JitLoadOp.java    | 21 ++++++-
+ .../gen/AbstractToyJitCodeGeneratorTest.java  | 58 +++++++++++++++++++
+ 8 files changed, 180 insertions(+), 17 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowExecutor.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowExecutor.java
+index e3e84e43f0..158d8faf72 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowExecutor.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowExecutor.java
+@@ -21,6 +21,7 @@ import java.util.Objects;
+ 
+ import ghidra.pcode.emu.jit.JitPassage;
+ import ghidra.pcode.emu.jit.JitPassage.*;
++import ghidra.pcode.emu.jit.analysis.JitDataFlowState.MiniDFState;
+ import ghidra.pcode.emu.jit.op.*;
+ import ghidra.pcode.emu.jit.var.*;
+ import ghidra.pcode.exec.*;
+@@ -279,13 +280,22 @@ class JitDataFlowExecutor extends PcodeExecutor<JitVal> {
+ 	 * @return the varnode, or null if the access is to memory or at a computed offset
+ 	 */
+ 	private Varnode getFixedVarnode(AddressSpace space, JitVal offset, int size) {
+-		if (!(space.isRegisterSpace() || space.isUniqueSpace()) ||
+-			!(offset instanceof JitConstVal c)) {
++		if (!isVarnodeSpace(space) || !(offset instanceof JitConstVal c)) {
+ 			return null;
+ 		}
+ 		return new Varnode(space.getAddress(c.value().longValue()), size);
+ 	}
+ 
++	/**
++	 * Check if the passage keeps the varnodes of the given space in JVM locals
++	 * 
++	 * @param space the space
++	 * @return true for the register and unique spaces
++	 */
++	private static boolean isVarnodeSpace(AddressSpace space) {
++		return space.isRegisterSpace() || space.isUniqueSpace();
++	}
++
+ 	@Override
+ 	public void executeLoad(PcodeOp op) {
+ 		/**
+@@ -306,6 +316,19 @@ class JitDataFlowExecutor extends PcodeExecutor<JitVal> {
+ 			state.setVar(outVar, out);
+ 			return;
+ 		}
++		if (isVarnodeSpace(space)) {
++			/**
++			 * At a computed offset, the load may read any varnode of the space. The generator
++			 * retires the live varnodes before it, so the op-use model must consider their
++			 * definitions as of the load used. A store there needs nothing extra here: the
++			 * generator retires the live varnodes before it and births them after.
++			 */
++			JitOutVar out = dfm.generateOutVar(outVar);
++			MiniDFState captured = ((JitDataFlowState) state).captureState();
++			dfm.notifyOp(new JitLoadOp(op, out, space, offset, captured));
++			state.setVar(outVar, out);
++			return;
++		}
+ 		beforeLoad(op, space, offset, outVar.getSize());
+ 
+ 		JitVal out = state.getVar(space, offset, outVar.getSize(), true, reason);
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowModel.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowModel.java
+index c8ee1a48fe..e5cff978e2 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowModel.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowModel.java
+@@ -93,8 +93,9 @@ import ghidra.program.model.pcode.Varnode;
+  * are allocated as JVM locals, so we must know how they are used and defined. Direct memory
+  * accesses generate {@link JitDirectMemoryVar} and {@link JitMemoryOutVar}. Indirect memory
+  * accesses are denoted by the {@link JitLoadOp load} and {@link JitStoreOp store} op nodes, not as
+- * variables. There is a dummy {@link JitIndirectMemoryVar} singleton, so that the state can return
+- * something when the memory address is not fixed.
++ * variables, as are accesses to the register or unique space at a computed offset. There is a dummy
++ * {@link JitIndirectMemoryVar} singleton, so that the state can return something when the memory
++ * address is not fixed.
+  * 
+  * <h2>Inter-block analysis</h2>
+  * <p>
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitOpUseModel.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitOpUseModel.java
+index 3c15a187a1..136b13fa39 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitOpUseModel.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitOpUseModel.java
+@@ -66,7 +66,9 @@ import ghidra.program.model.pcode.Varnode;
+  * {@link JitDataFlowBlockAnalyzer#getVar(Varnode)}. For userops, we capture the intra-block
+  * analysis state into {@link JitCallOtherOpIf#dfState()} <em>at the time of invocation</em>. We can
+  * then use {@link MiniDFState#getVar(Varnode)}. The defining op for each retired SSA variable is
+- * considered used.
++ * considered used. The same goes for a {@link JitLoadOp load} from the register or unique space at
++ * a computed offset: it may read any varnode, so all live varnodes are retired before it, and the
++ * load captures the analysis state into {@link JitLoadOp#dfState()}.
+  * <p>
+  * Retirement due to block flow requires a little more attention. Consider an op that defines a
+  * variable, where that op exists in a block that ends with a conditional branch. The analyzer does
+@@ -194,6 +196,19 @@ public class JitOpUseModel {
+ 				visitVal(val);
+ 			}
+ 		}
++
++		/**
++		 * Visit a varnode that will be retired before a load from the register or unique space at
++		 * a computed offset
++		 * 
++		 * @param vn the retired varnode
++		 * @param load the load op
++		 */
++		void visitLoadRetireable(Varnode vn, JitLoadOp load) {
++			for (JitVal val : load.dfState().getDefinitions(vn)) {
++				visitVal(val);
++			}
++		}
+ 	}
+ 
+ 	/**
+@@ -288,12 +303,19 @@ public class JitOpUseModel {
+ 				continue;
+ 			}
+ 			for (PcodeOp op : block.getCode()) {
+-				if (dfm.getJitOp(op) instanceof JitCallOtherOpIf callother) {
++				JitOp jitOp = dfm.getJitOp(op);
++				if (jitOp instanceof JitCallOtherOpIf callother) {
+ 					for (Varnode vn : getCallOtherRetireVarnodes(block, callother)) {
+ 						// We only want the side effect: Adds needed phi.
+ 						callother.dfState().getVar(vn); // Visit is later
+ 					}
+ 				}
++				else if (jitOp instanceof JitLoadOp load && load.dfState() != null) {
++					for (Varnode vn : vsm.getLiveVars(block)) {
++						// Likewise
++						load.dfState().getVar(vn);
++					}
++				}
+ 			}
+ 
+ 			for (Varnode vn : getCouldRetireVarnodes(block)) {
+@@ -319,6 +341,11 @@ public class JitOpUseModel {
+ 						collector.visitCallOtherRetireable(vn, callotherOp);
+ 					}
+ 				}
++				else if (jitOp instanceof JitLoadOp load && load.dfState() != null) {
++					for (Varnode vn : vsm.getLiveVars(block)) {
++						collector.visitLoadRetireable(vn, load);
++					}
++				}
+ 				if (!jitOp.canBeRemoved()) {
+ 					collector.visitOp(jitOp);
+ 				}
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldedState.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldedState.java
+index 4ca30df8d3..e73f0ec1dc 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldedState.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldedState.java
+@@ -30,7 +30,6 @@ import ghidra.program.model.address.AddressSpace;
+ import ghidra.program.model.lang.Language;
+ import ghidra.program.model.lang.Register;
+ import ghidra.program.model.mem.MemBuffer;
+-import ghidra.util.Msg;
+ 
+ /**
+  * A p-code executor state on {@link MaskedBytes}.
+@@ -157,7 +156,13 @@ public class FoldedState implements PcodeExecutorState<MaskedBytes> {
+ 			}
+ 		}
+ 		catch (ConcretionError e) {
+-			Msg.warn(this, "Should not get unknown offsets in unique or register space");
++			// A store at a computed offset may write any part of the space
++			if (space.isUniqueSpace()) {
++				uniqSpace.clear();
++			}
++			else {
++				regSpace.clear();
++			}
+ 		}
+ 	}
+ 
+@@ -184,7 +189,7 @@ public class FoldedState implements PcodeExecutorState<MaskedBytes> {
+ 			}
+ 		}
+ 		catch (ConcretionError e) {
+-			Msg.warn(this, "Should not get unknown offsets in unique or register space");
++			// A load at a computed offset may read any part of the space
+ 		}
+ 		return MaskedBytes.ofUnknown(size);
+ 	}
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/LoadOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/LoadOpGen.java
+index 9782b6d8cd..ee0e6c1313 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/LoadOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/LoadOpGen.java
+@@ -36,6 +36,8 @@ import ghidra.pcode.emu.jit.gen.util.Emitter.*;
+ import ghidra.pcode.emu.jit.gen.util.Methods.Inv;
+ import ghidra.pcode.emu.jit.gen.util.Methods.RetReq;
+ import ghidra.pcode.emu.jit.gen.util.Types.*;
++import ghidra.pcode.emu.jit.gen.var.VarGen;
++import ghidra.pcode.emu.jit.gen.var.VarGen.BlockTransition;
+ import ghidra.pcode.emu.jit.op.JitLoadOp;
+ import ghidra.program.model.lang.Endian;
+ 
+@@ -43,8 +45,14 @@ import ghidra.program.model.lang.Endian;
+  * The generator for a {@link JitLoadOp load}.
+  * 
+  * <p>
+- * These ops are currently presumed to be indirect memory accesses. <b>TODO</b>: If we fold
+- * constants, we could convert some of these to direct.
++ * These ops are indirect accesses: to memory, or to the register or unique space at a computed
++ * offset. (A load from either of those spaces at a constant offset is a copy from the varnode
++ * there.) <b>TODO</b>: If we fold constants, we could convert some memory accesses to direct.
++ * 
++ * <p>
++ * A load from the register or unique space may read any varnode of the space, so we first emit
++ * code to retire all live variables, as for a userop invoked with the Standard strategy. They stay
++ * alive, so they need no birthing after.
+  * 
+  * <p>
+  * We request a field to pre-fetch the {@link JitBytesPcodeExecutorStateSpace space} and emit code
+@@ -266,6 +274,12 @@ public enum LoadOpGen implements OpGen<JitLoadOp> {
+ 			JitCodeGenerator<THIS> gen, JitLoadOp op, JitBlock block, Scope scope) {
+ 		FieldForSpaceIndirect field = gen.requestFieldForSpaceIndirect(op.space());
+ 
++		if (op.space().isRegisterSpace() || op.space().isUniqueSpace()) {
++			BlockTransition<THIS> transition =
++				VarGen.computeBlockTransition(localThis, gen, block, null);
++			em = em.emit(transition::genFwd);
++		}
++
+ 		var emArr = em
+ 				.emit(field::genLoad, localThis, gen)
+ 				.emit(gen::genReadToStack, localThis, op.offset(), LongJitType.I8, Ext.ZERO)
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/StoreOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/StoreOpGen.java
+index 343cc608ee..834500f84c 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/StoreOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/StoreOpGen.java
+@@ -36,6 +36,8 @@ import ghidra.pcode.emu.jit.gen.util.Emitter.*;
+ import ghidra.pcode.emu.jit.gen.util.Methods.Inv;
+ import ghidra.pcode.emu.jit.gen.util.Methods.RetReq;
+ import ghidra.pcode.emu.jit.gen.util.Types.*;
++import ghidra.pcode.emu.jit.gen.var.VarGen;
++import ghidra.pcode.emu.jit.gen.var.VarGen.BlockTransition;
+ import ghidra.pcode.emu.jit.op.JitStoreOp;
+ import ghidra.program.model.lang.Endian;
+ 
+@@ -43,8 +45,14 @@ import ghidra.program.model.lang.Endian;
+  * The generator for a {@link JitStoreOp store}.
+  * 
+  * <p>
+- * These ops are currently presumed to be indirect memory accesses. <b>TODO</b>: If we fold
+- * constants, we could convert some of these to direct.
++ * These ops are indirect accesses: to memory, or to the register or unique space at a computed
++ * offset. (A store to either of those spaces at a constant offset is a copy to the varnode there.)
++ * <b>TODO</b>: If we fold constants, we could convert some memory accesses to direct.
++ * 
++ * <p>
++ * A store to the register or unique space may write any varnode of the space, so we first emit
++ * code to retire all live variables and, after the store, code to birth them again, as for a userop
++ * invoked with the Standard strategy.
+  * 
+  * <p>
+  * We request a field to pre-fetch the {@link JitBytesPcodeExecutorStateSpace space} and emit code
+@@ -247,6 +255,12 @@ public enum StoreOpGen implements OpGen<JitStoreOp> {
+ 			JitCodeGenerator<THIS> gen, JitStoreOp op, JitBlock block, Scope scope) {
+ 		FieldForSpaceIndirect field = gen.requestFieldForSpaceIndirect(op.space());
+ 
++		BlockTransition<THIS> transition = null;
++		if (op.space().isRegisterSpace() || op.space().isUniqueSpace()) {
++			transition = VarGen.computeBlockTransition(localThis, gen, block, null);
++			em = em.emit(transition::genFwd);
++		}
++
+ 		Local<TRef<byte[]>> localArr = scope.decl(Types.T_BYTE_ARR, "arr");
+ 		var emSpaceOffset = em
+ 				.emit(field::genLoad, localThis, gen)
+@@ -277,7 +291,7 @@ public enum StoreOpGen implements OpGen<JitStoreOp> {
+ 					.emit(this::genRunConvDouble, localArr, endian, t);
+ 			default -> throw new AssertionError();
+ 		};
+-		return new LiveOpResult(emConv
++		var emStored = emConv
+ 				.emit(Op::aload, localArr)
+ 				.emit(Op::ldc__i, 0)
+ 				.emit(Op::ldc__i, op.value().size())
+@@ -288,6 +302,10 @@ public enum StoreOpGen implements OpGen<JitStoreOp> {
+ 				.step(Inv::takeArg)
+ 				.step(Inv::takeArg)
+ 				.step(Inv::takeObjRef)
+-				.step(Inv::retVoid));
++				.step(Inv::retVoid);
++		if (transition != null) {
++			emStored = emStored.emit(transition::genInv);
++		}
++		return new LiveOpResult(emStored);
+ 	}
+ }
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/op/JitLoadOp.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/op/JitLoadOp.java
+index 6e5e611d72..1341491cf4 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/op/JitLoadOp.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/op/JitLoadOp.java
+@@ -17,6 +17,7 @@ package ghidra.pcode.emu.jit.op;
+ 
+ import java.util.List;
+ 
++import ghidra.pcode.emu.jit.analysis.JitDataFlowState.MiniDFState;
+ import ghidra.pcode.emu.jit.analysis.JitTypeBehavior;
+ import ghidra.pcode.emu.jit.var.JitOutVar;
+ import ghidra.pcode.emu.jit.var.JitVal;
+@@ -31,9 +32,25 @@ import ghidra.program.model.pcode.PcodeOp;
+  * @param out the use-def variable node for the output
+  * @param space the address space
+  * @param offset the use-def node for the offset
++ * @param dfState for a load from the register or unique space at a computed offset, the captured
++ *            data flow state at the load, because the load may read any varnode of the space;
++ *            otherwise null
+  */
+-public record JitLoadOp(PcodeOp op, JitOutVar out, AddressSpace space, JitVal offset)
+-		implements JitDefOp {
++public record JitLoadOp(PcodeOp op, JitOutVar out, AddressSpace space, JitVal offset,
++		MiniDFState dfState) implements JitDefOp {
++
++	/**
++	 * Construct the use-def node for a load from memory
++	 * 
++	 * @param op the p-code op
++	 * @param out the use-def variable node for the output
++	 * @param space the address space
++	 * @param offset the use-def node for the offset
++	 */
++	public JitLoadOp(PcodeOp op, JitOutVar out, AddressSpace space, JitVal offset) {
++		this(op, out, space, offset, null);
++	}
++
+ 	@Override
+ 	public String toString(PcodeUseropSymbolMap symbols) {
+ 		return "%s[op=%s, out=%s, space=%s, offset=%s]".formatted(
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+index 99c04dba36..abf2f29fdf 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+@@ -204,6 +204,64 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 					})));
+ 	}
+ 
++	/**
++	 * Test a load and a store in the register space at an offset computed at run time
++	 * 
++	 * <p>
++	 * Either may access any register, so the passage must retire the registers it holds before
++	 * each, and birth them again after the store. Depending on {@code r2}, the load must see
++	 * {@code r0}, written but not yet retired, or {@code r6}'s first value, which nothing else reads.
++	 * The store may change {@code r5}, so it may no longer be taken for the constant 7, and the
++	 * retirement of {@code r0} must not undo the store.
++	 */
++	@Test
++	public void testComputedRegisterLoadStore() throws Exception {
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				r0 = r1 + 1;
++				r5 = 7;
++				r6 = r1 + 2;
++				local p:2 = r2:2 + 0x1000:2;
++				r3 = *[register]:8 p;
++				*[register]:8 p = r4;
++				r7 = r5 + 1;
++				r6 = 0;
++				"""),
++			List.of(
++				new Case("r0", """
++						r1 = 0x0011223344556677;
++						r2 = 0;
++						r4 = 0x8899aabbccddeeff;
++						""",
++					List.of(
++						ev("r0", "0x8899aabbccddeeff"),
++						ev("r3", "0x0011223344556678"),
++						ev("r5", "7"),
++						ev("r6", "0"),
++						ev("r7", "8"))),
++				new Case("r5", """
++						r1 = 0x0011223344556677;
++						r2 = 0x28;
++						r4 = 0x8899aabbccddeeff;
++						""",
++					List.of(
++						ev("r0", "0x0011223344556678"),
++						ev("r3", "7"),
++						ev("r5", "0x8899aabbccddeeff"),
++						ev("r6", "0"),
++						ev("r7", "0x8899aabbccddef00"))),
++				new Case("r6", """
++						r1 = 0x0011223344556677;
++						r2 = 0x30;
++						r4 = 0x8899aabbccddeeff;
++						""",
++					List.of(
++						ev("r0", "0x0011223344556678"),
++						ev("r3", "0x0011223344556679"),
++						ev("r5", "7"),
++						ev("r6", "0"),
++						ev("r7", "8")))));
++	}
++
+ 	@Test
+ 	public void testPartsOfVariablesUsedWhole() throws Exception {
+ 		/**
+-- 
+2.43.0
+
