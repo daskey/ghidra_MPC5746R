@@ -23,11 +23,11 @@ import ghidra.program.model.lang.Language;
 import ghidra.program.model.lang.Register;
 
 public class RunJitChecks extends GhidraScript {
-	/** se_mr r0,r0; se_b . */
-	static final byte[] CODE = { 0x01, 0x00, (byte) 0xe8, 0x00 };
+	/** Three times se_mr r0,r0, then se_b . */
+	static final byte[] CODE = { 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, (byte) 0xe8, 0x00 };
 	static final long START = 0x10000000L;
 
-	/** The cases, by the fault they show */
+	/** The cases: the fault each shows, then the p-code of the first instruction, the second, .. */
 	static final String[][] CASES = {
 		// A part of a register that the passage also uses whole
 		{ "part", "r4 = zext(r4:1);" },
@@ -72,18 +72,59 @@ public class RunJitChecks extends GhidraScript {
 		{ "float", "local d:8 = *:8 r6; local e:8 = d f+ d; r5 = e:4;" },
 		// A temporary narrower than an int
 		{ "narrow temporary", "local t:1 = r4:1 + 0xa8:1; r5 = 1; if (t) goto <a>; r5 = 2; <a>" },
+		// A store inside what is left of a value after a store to its last bytes
+		{ "partial write", "local x:8 = zext(r4) * 0x10001:8; x[0,8] = r5:1; x[24,8] = r6(3); " +
+			"r5 = x:4; r4 = x(4);" },
+		{ "partial write", "local x:8 = zext(r4) * 0x10001:8; x[0,16] = r5:2; x[24,8] = r6(3); " +
+			"r5 = x:4; r4 = x(4);" },
+		// A load or store in the register space at a fixed offset (r5 is at 0x14)
+		{ "fixed register", "r5 = r4 + r6; *[register]:2 0x14:4 = r4:2;" },
+		{ "fixed register", "r5 = r4 + r6; r4 = zext(*[register]:2 0x14:4);" },
+		// A variable from r2 to the top byte of r5, whose last leg runs over r5's low byte
+		{ "wide leg", "local x:13 = *[register]:13 0x8:4; *[register]:1 0x17:4 = 1:1; " +
+			"if (r4 s< 0) goto <a>; *[register]:4 0x12:4 = 0:4; <a>" },
+		// A load or store in the register space at a computed offset: r5, or r4 for some values
+		{ "computed register", "r5 = r4 + r6; local p:4 = ((r4 >> 2) & 4:4) + 0x10:4; " +
+			"r4 = *[register]:4 p;" },
+		{ "computed register", "r5 = r4 + r6; local p:4 = ((r4 >> 2) & 4:4) + 0x10:4; " +
+			"*[register]:4 p = r6;" },
+		{ "computed register", "r5 = 7; local p:4 = ((r4 >> 2) & 4:4) + 0x10:4; " +
+			"*[register]:4 p = r6; r4 = r5 + 1;" },
+		{ "computed register", "r5 = r4 + r6; local p:4 = ((r4 >> 2) & 4:4) + 0x10:4; " +
+			"r4 = *[register]:4 p; r5 = 0;" },
+		// A constant folded where a branch also leads that was still queued when the passage met
+		// its limit of ten strides: this instruction's and the nine branches'
+		{ "queued branch", "if (r4 == 1) goto 0x10000004; ".repeat(9) +
+			"if (r4 s< 0) goto 0x10000002; r5 = 0;", "r5 = r5 + 3;" },
+		// A subroutine called twice in a row. Its return is folded to the first call, and the
+		// second leaves the passage, in which nothing reads r5
+		{ "missed return", "LR = 0x10000002; goto 0x10000004;",
+			"LR = 0x10000006; goto 0x10000004;", "r5 = r4 + r6; return [LR];" },
+		// The same where the second returns to 0, as the p-code injected at the first's target
+		// has no address of its own
+		{ "return to zero", "r5 = 0; LR = 0x10000002; goto 0x10000004;",
+			"LR = 0; r5 = r5 + 1; if (r5 != 2) goto 0x10000004; goto 0x10000006;",
+			"return [LR];" },
 	};
 
 	/** The values of r4 each case runs from */
 	static final long[] VALUES = { 0xa15c7658L, 0xf234f0f0L, 0x00001000L, 0xffff8000L };
 
-	/** Run the p-code, then the instruction at START, from r4 and fixed r5 and r6: "r4=.. r5=.." */
-	String run(PcodeEmulator emu, String sleigh, long r4) throws Exception {
+	/**
+	 * Run a case's p-code, each string before its own instruction from START on, from r4 and fixed
+	 * r5 and r6: "r4=.. r5=.."
+	 */
+	String run(PcodeEmulator emu, String[] c, long r4) throws Exception {
 		Language lang = currentProgram.getLanguage();
 		Address start = lang.getDefaultSpace().getAddress(START);
 		emu.getSharedState().setVar(start, CODE.length, true, CODE);
-		emu.inject(start, sleigh + " emu_exec_decoded();");
-		emu.addBreakpoint(start.add(2), "1:1");
+		Address next = start;
+		for (int i = 1; i < c.length; i++) {
+			emu.inject(next, c[i] + " emu_exec_decoded();");
+			next = next.add(2);
+		}
+		emu.addBreakpoint(next, "1:1");
+		emu.addBreakpoint(lang.getDefaultSpace().getAddress(0), "1:1");
 		PcodeThread<byte[]> t = emu.newThread();
 		t.overrideCounter(start);
 		t.overrideContextWithDefault();
@@ -98,7 +139,7 @@ public class RunJitChecks extends GhidraScript {
 			t.run();
 		}
 		catch (InterruptPcodeExecutionException e) {
-			// at the breakpoint after the instruction
+			// at the breakpoint after the last instruction, or the one at 0
 		}
 		catch (Throwable e) {
 			Throwable root = e;
@@ -124,16 +165,17 @@ public class RunJitChecks extends GhidraScript {
 		for (String[] c : CASES) {
 			int[] count = counts.computeIfAbsent(c[0], k -> new int[2]);
 			for (long r4 : VALUES) {
-				String interpreted = run(new PcodeEmulator(lang), c[1], r4);
+				String interpreted = run(new PcodeEmulator(lang), c, r4);
 				String jit = run(new JitPcodeEmulator(lang, new JitConfiguration(),
-					MethodHandles.lookup()), c[1], r4);
+					MethodHandles.lookup()), c, r4);
 				runs++;
 				count[1]++;
 				if (!interpreted.equals(jit)) {
 					differ++;
 					count[0]++;
 					println("DIFFERS  r4=%08x  %s  PcodeEmulator: %s  JitPcodeEmulator: %s"
-							.formatted(r4, c[1], interpreted, jit));
+							.formatted(r4, String.join(" | ", Arrays.asList(c).subList(1, c.length)),
+								interpreted, jit));
 				}
 			}
 		}

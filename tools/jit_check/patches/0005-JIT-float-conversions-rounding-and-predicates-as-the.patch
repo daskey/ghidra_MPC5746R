@@ -1,7 +1,7 @@
 From 9fc388f3114376463e8c47e5dfeabee1b11aad6d Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 18 Dec 2026 23:07:58 +0000
-Subject: [PATCH 5/6] JIT: float conversions, rounding and predicates as the
+Subject: [PATCH 05/13] JIT: float conversions, rounding and predicates as the
  interpreter does
 
 - INT2FLOAT treated its input as unsigned, so a negative input narrower

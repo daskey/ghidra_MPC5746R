@@ -1,0 +1,107 @@
+From 5c395353087a558f23c7341a6f4c4d0321800fd6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 05:34:11 +0000
+Subject: [PATCH 12/13] JIT: keep what only the exit of a missed indirect
+ branch reads
+
+An indirect branch whose target was folded as the passage was decoded, and
+later invalidated, remains an internal branch to the folded target. At run
+time any other target leaves the passage and retires every live variable. That
+exit is not among the block's branches out, so the use model did not know of
+it: an op whose output nothing else in the passage reads was removed, and the
+exit retired whatever the variable had held before.
+
+A subroutine called twice in a row is enough: its return is folded to the first
+call, whence it is called again, so every flow stays in the passage. The second
+return leaves it, with the registers the subroutine had set still at their
+earlier values. The subroutine is an entry point of the passage, too, so any
+later caller of it got the same.
+
+Test: testMissedBranchIndKeepsWhatOnlyTheExitReads.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../pcode/emu/jit/analysis/JitOpUseModel.java | 24 ++++++++++++++++---
+ .../jit/gen/FoldingJitCodeGeneratorTest.java  | 22 +++++++++++++++++
+ 2 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitOpUseModel.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitOpUseModel.java
+index 136b13fa39..372f41b902 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitOpUseModel.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitOpUseModel.java
+@@ -237,11 +237,29 @@ public class JitOpUseModel {
+ 		return vsm.getLiveVars(block);
+ 	}
+ 
++	/**
++	 * Check if this block ends in an indirect branch whose target is only presumed
++	 * <p>
++	 * An indirect branch whose target was folded during decode, and later invalidated, remains an
++	 * internal branch to the folded target. At run time, any other target leaves the passage. That
++	 * exit is not among the block's {@link JitBlock#branchesOut() exits}, though it retires all of
++	 * its live varnodes, as they do.
++	 * 
++	 * @param block the block to examine
++	 * @return true if the block may leave the passage via such a branch
++	 */
++	private boolean mayMissTarget(JitBlock block) {
++		return block.branchesFrom()
++				.stream()
++				.anyMatch(br -> dfm.getJitOp(br.from()) instanceof JitBranchIndOp);
++	}
++
+ 	/**
+ 	 * Get the varnodes that could be retired upon leaving this block
+ 	 * <p>
+-	 * If the block has an {@link JitBlock#branchesOut() exit} branch, then all live varnodes could
+-	 * be retired. The result is the union of retired varnodes among each flow
++	 * If the block has an {@link JitBlock#branchesOut() exit} branch, or
++	 * {@link #mayMissTarget(JitBlock) may miss} the target of an internal one, then all live
++	 * varnodes could be retired. The result is the union of retired varnodes among each flow
+ 	 * {@link JitBlock#flowsFrom() from} the block. Note that every block must have a means of
+ 	 * leaving, i.e., {@link JitBlock#branchesOut()} and {@link JitBlock#flowsFrom()} cannot both be
+ 	 * empty.
+@@ -254,7 +272,7 @@ public class JitOpUseModel {
+ 	 * @return the set of varnodes that could be retired
+ 	 */
+ 	private Set<Varnode> getCouldRetireVarnodes(JitBlock block) {
+-		if (!block.branchesOut().isEmpty()) {
++		if (!block.branchesOut().isEmpty() || mayMissTarget(block)) {
+ 			return vsm.getLiveVars(block);
+ 		}
+ 
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+index cdb6d08aeb..e4a8c77573 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+@@ -392,4 +392,26 @@ public class FoldingJitCodeGeneratorTest extends AbstractJitCodeGeneratorTest {
+ 		assertEquals(3, tr.getLongRegVal("r1"));
+ 		assertEquals(1, tr.getLongRegVal("r2"));
+ 	}
++
++	@Test
++	public void testMissedBranchIndKeepsWhatOnlyTheExitReads() throws Exception {
++		/**
++		 * A subroutine called from two places. Its return is folded to the first, whence it is
++		 * called again, so every flow stays in the passage, and nothing in the passage reads r1 or
++		 * r3. The second return misses the folded target and leaves the passage, though, so both
++		 * must be written.
++		 */
++		Translation tr = translateLang(getLanguageID(), 0x00400000, """
++				imm r2,#0
++				imm r3,#9
++				imm r0,#0
++				imm r1,#7
++				br r0
++				""", Map.ofEntries(
++			Map.entry(0x00400000L, "r0 = 0x00400002; goto 0x00400006;"),
++			Map.entry(0x00400004L, "r0 = 0x00401000; goto 0x00400006;")));
++		assertEquals(0x00401000, tr.runClean());
++		assertEquals(7, tr.getLongRegVal("r1"));
++		assertEquals(9, tr.getLongRegVal("r3"));
++	}
+ }
+-- 
+2.43.0
+

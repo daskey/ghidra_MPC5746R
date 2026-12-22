@@ -1,0 +1,154 @@
+From 661ce918a560a71bb283a44f851bd8763beb6f64 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 05:20:30 +0000
+Subject: [PATCH 11/13] JIT: re-validate constants at the targets of branches a
+ quota left queued
+
+Constants are folded as a passage is decoded, along the way that is decoded
+first, then re-validated along every internal branch. When decoding met a
+quota (10 strides, say), the branches still in the queue were converted to
+internal ones, where their targets had since been decoded, only as the
+passage was finished: after the re-validation. So a constant folded at such
+a target stayed, though the branch brings another value. For
+
+    if (r3 != 0) goto <next>;
+    r1 = 0;
+    <next>
+    r1 = r1 + 3;
+
+with the branch to <next> left in the queue, r1 was 3 whatever it had been.
+The target is an entry point of the passage, too, so any later passage that
+jumped there got the constant as well.
+
+The branches are now settled before the constants are re-validated.
+
+Test: testNotFoldedAtTargetOfBranchLeftByQuota.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../emu/jit/decode/DecoderForOnePassage.java  | 42 ++++++++++++-------
+ .../jit/gen/FoldingJitCodeGeneratorTest.java  | 34 +++++++++++++++
+ 2 files changed, 62 insertions(+), 14 deletions(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/decode/DecoderForOnePassage.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/decode/DecoderForOnePassage.java
+index 7587827eb5..624bb4f82b 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/decode/DecoderForOnePassage.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/decode/DecoderForOnePassage.java
+@@ -174,7 +174,34 @@ public class DecoderForOnePassage {
+ 		strides.add(stride);
+ 	}
+ 
++	/**
++	 * Sort out the branches still in the queue, which decoding leaves there if it meets a quota
++	 * <p>
++	 * {@link ExtBranch} records are converted to {@link IntBranch} records where the target has
++	 * been decoded since the branch was queued.
++	 */
++	private void sortRemainingBranches() {
++		for (RExtBranch eb : externalBranches.remaining()) {
++			PcodeOp to = firstOps.get(eb.to());
++			if (to != null && eb.reach().canReachWithoutCtxMod()) {
++				internalBranches.put(eb.from(), eb.toIntBranch(to));
++			}
++			else {
++				otherBranches.put(eb.from(), eb);
++			}
++		}
++		externalBranches.clear();
++	}
++
++	/**
++	 * Settle the passage's branches, then re-validate the constants folded during decode
++	 * <p>
++	 * The branches must come first. Each internal branch brings another state to its target, and
++	 * what was folded there on the way that was decoded first may not hold for it. That includes
++	 * the branches that a quota left in the queue.
++	 */
+ 	void revalidateFolded() {
++		sortRemainingBranches();
+ 		if (decoder.thread.getMachine().getConfiguration().foldConstants()) {
+ 			new FoldRevalidator(this).revalidate();
+ 		}
+@@ -185,8 +212,7 @@ public class DecoderForOnePassage {
+ 	 * <p>
+ 	 * The strides are sorted by their seeds (contextreg value then address), and their code
+ 	 * concatenated together. The various types of branches are also all combined. (They can still
+-	 * be distinguished by type.) {@link ExtBranch} records are converted to {@link IntBranch}
+-	 * records where possible.
++	 * be distinguished by type.)
+ 	 * 
+ 	 * @return the passage
+ 	 */
+@@ -197,18 +223,6 @@ public class DecoderForOnePassage {
+ 			strides.stream().flatMap(b -> b.instructions().stream()).toList();
+ 		Map<PcodeOp, PBranch> branches = otherBranches;
+ 		branches.putAll(internalBranches);
+-		for (RExtBranch eb : externalBranches.remaining()) {
+-			if (!eb.reach().canReachWithoutCtxMod()) {
+-				branches.put(eb.from(), eb);
+-			}
+-			PcodeOp to = firstOps.get(eb.to());
+-			if (to != null) {
+-				branches.put(eb.from(), eb.toIntBranch(to));
+-			}
+-			else {
+-				branches.put(eb.from(), eb);
+-			}
+-		}
+ 		return new JitPassage(decoder.thread.getLanguage(), seed, code, decoder.library,
+ 			instructions, branches, MapUtils.invertMap(firstOps), folded);
+ 	}
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+index 1f7b44dcf3..cdb6d08aeb 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+@@ -27,6 +27,7 @@ import org.hamcrest.Matchers;
+ import org.junit.Test;
+ 
+ import ghidra.app.plugin.processors.sleigh.SleighLanguage;
++import ghidra.pcode.emu.jit.JitConfiguration;
+ import ghidra.pcode.emu.jit.analysis.JitTypeModel;
+ import ghidra.pcode.emu.jit.analysis.JitVarScopeModel;
+ import ghidra.pcode.exec.PcodeProgram;
+@@ -358,4 +359,37 @@ public class FoldingJitCodeGeneratorTest extends AbstractJitCodeGeneratorTest {
+ 		assertEquals(0, tr.getLongRegVal("r4"));
+ 		assertEquals(123, tr.getLongRegVal("r0"));
+ 	}
++
++	@Test
++	public void testNotFoldedAtTargetOfBranchLeftByQuota() throws Exception {
++		/**
++		 * The passage reaches its limit of strides with the branch to 0x00400004 still queued. The
++		 * first stride has already decoded that target, falling into it with r1 = 0. The branch
++		 * brings whatever r1 was, so what is computed from r1 there must not be folded.
++		 */
++		StringBuilder branches = new StringBuilder();
++		for (int i = 1; i < new JitConfiguration().maxPassageStrides(); i++) {
++			branches.append("if (r0 == %d) goto 0x%08x;\n".formatted(i, 0x00400100 + 0x10 * i));
++		}
++		Translation tr = translateLang(getLanguageID(), 0x00400000, """
++				imm r2,#1
++				imm r1,#0
++				add r1,#3
++				""", Map.ofEntries(
++			Map.entry(0x00400000L, branches + """
++					if (r3 != 0) goto 0x00400004;
++					emu_exec_decoded();
++					""")));
++		tr.setLongRegVal("r1", 5);
++		tr.setLongRegVal("r3", 1);
++		tr.runDecodeErr(0x00400006);
++		assertEquals(8, tr.getLongRegVal("r1"));
++		assertEquals(0, tr.getLongRegVal("r2"));
++
++		tr.setLongRegVal("r1", 5);
++		tr.setLongRegVal("r3", 0);
++		tr.runDecodeErr(0x00400006);
++		assertEquals(3, tr.getLongRegVal("r1"));
++		assertEquals(1, tr.getLongRegVal("r2"));
++	}
+ }
+-- 
+2.43.0
+

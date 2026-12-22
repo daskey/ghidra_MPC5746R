@@ -1,0 +1,133 @@
+From 3362527d053e44d89362e83c9abfc4f6f4bbe65e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 00:10:57 +0000
+Subject: [PATCH 08/13] JIT: a register load or store at a fixed offset goes
+ through the locals
+
+The data flow analysis took a LOAD or STORE in the register or unique
+space at a constant offset as a read or write of the varnode there, as
+languages export *[register]:4 regaddr for a register computed when
+decoding (PowerPC lswi and stswi, AArch64 by-element SIMD operands,
+Dalvik's registers). But the generator still made it access the state
+directly, bypassing the JVM locals that hold those varnodes. So a load
+missed a value not yet retired, and the retirement of a local wrote
+over what a store had written. For example, after r0 = r1 followed by
+a 4-byte store at r0's third byte, the JIT left r0 as r1.
+
+Such a load or store is now a copy from or to its varnode, as the
+interpreter treats it.
+
+Test: testFixedRegisterLoadStore.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../emu/jit/analysis/JitDataFlowExecutor.java | 39 +++++++++++++++++++
+ .../gen/AbstractToyJitCodeGeneratorTest.java  | 27 +++++++++++++
+ 2 files changed, 66 insertions(+)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowExecutor.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowExecutor.java
+index 7c15dab570..e3e84e43f0 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowExecutor.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowExecutor.java
+@@ -262,6 +262,30 @@ class JitDataFlowExecutor extends PcodeExecutor<JitVal> {
+ 
+ 	// Callother is handled in JitDataFlowUseropLibrary.WrappedUseropDefinition
+ 
++	/**
++	 * Get the varnode a load or store accesses, if it is in the register or unique space at a
++	 * fixed offset
++	 * <p>
++	 * The passage keeps the varnodes of those spaces in JVM locals, births them from the state and
++	 * retires them to it. A load or store at a constant offset there is just a read or write of the
++	 * varnode at that offset, e.g., as a language exports {@code *[register]:4 regaddr} for a
++	 * register it computes when decoding. So, it must go through the locals, too. Accessing the
++	 * state directly, as for memory, would bypass them: a load would miss a value not yet retired,
++	 * and the retirement of a local would overwrite what a store wrote.
++	 * 
++	 * @param space the space of the load or store
++	 * @param offset the offset, folded if possible
++	 * @param size the size of the access
++	 * @return the varnode, or null if the access is to memory or at a computed offset
++	 */
++	private Varnode getFixedVarnode(AddressSpace space, JitVal offset, int size) {
++		if (!(space.isRegisterSpace() || space.isUniqueSpace()) ||
++			!(offset instanceof JitConstVal c)) {
++			return null;
++		}
++		return new Varnode(space.getAddress(c.value().longValue()), size);
++	}
++
+ 	@Override
+ 	public void executeLoad(PcodeOp op) {
+ 		/**
+@@ -274,6 +298,14 @@ class JitDataFlowExecutor extends PcodeExecutor<JitVal> {
+ 		// If folded, both breaks up the use-def graph and permits gen to use direct access.
+ 		JitVal offset = getFoldedOrVarInput(op, OPIDX_DEREF_OFFSET);
+ 		Varnode outVar = op.getOutput();
++		Varnode fixed = getFixedVarnode(space, offset, outVar.getSize());
++		if (fixed != null) {
++			JitVal in = state.getVar(fixed, reason);
++			JitOutVar out = dfm.generateOutVar(outVar);
++			dfm.notifyOp(new JitCopyOp(op, out, in));
++			state.setVar(outVar, out);
++			return;
++		}
+ 		beforeLoad(op, space, offset, outVar.getSize());
+ 
+ 		JitVal out = state.getVar(space, offset, outVar.getSize(), true, reason);
+@@ -289,6 +321,13 @@ class JitDataFlowExecutor extends PcodeExecutor<JitVal> {
+ 		// If folded, just breaks up the use-def graph
+ 		Varnode valVar = getStoreValue(op); // for size
+ 		JitVal val = getFoldedOrVarInput(op, OPIDX_STORE_VALUE);
++		Varnode fixed = getFixedVarnode(space, offset, valVar.getSize());
++		if (fixed != null) {
++			JitOutVar out = dfm.generateOutVar(fixed);
++			dfm.notifyOp(new JitCopyOp(op, out, val));
++			state.setVar(fixed, out);
++			return;
++		}
+ 		JitVal mod = arithmetic.modBeforeStore(op, space, offset, val);
+ 		beforeStore(op, space, offset, valVar.getSize(), mod);
+ 
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+index b71bc873e3..d90e6920a6 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+@@ -133,6 +133,33 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 						ev("r3", "0xff1122ccddeeff77")))));
+ 	}
+ 
++	@Test
++	public void testFixedRegisterLoadStore() throws Exception {
++		/**
++		 * A load or store in the register space at a constant offset, as a language exports for a
++		 * register it computes when decoding, accesses the register as the passage holds it. The
++		 * store must survive the write-back of r0, and the loads must see r3 before it is written
++		 * back. The offsets are chosen so the values are the same in either byte order.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				r0 = r1;
++				*[register]:4 0x1002:2 = r2:4;
++				r3 = r1 + r2;
++				r4 = *[register]:8 0x1018:2;
++				r5 = zext(*[register]:2 0x101b:2);
++				"""),
++			List.of(
++				new Case("only", """
++						r1 = 0x0011223344556677;
++						r2 = 0x8899aabbccddeeff;
++						""",
++					List.of(
++						ev("r0", "0x0011ccddeeff6677"),
++						ev("r3", "0x88aaccef11335576"),
++						ev("r4", "0x88aaccef11335576"),
++						ev("r5", "0xef11")))));
++	}
++
+ 	@Test
+ 	public void testPartsOfVariablesUsedWhole() throws Exception {
+ 		/**
+-- 
+2.43.0
+

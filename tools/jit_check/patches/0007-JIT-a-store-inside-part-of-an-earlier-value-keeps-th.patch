@@ -1,0 +1,116 @@
+From 00300d61fd777ac6ef0f60773fc1ab3baec693d1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 23:42:53 +0000
+Subject: [PATCH 07/13] JIT: a store inside part of an earlier value keeps the
+ rest of it
+
+When a store fell strictly inside one definition entry of a register,
+the data flow state re-keyed the right-hand remainder at the store's end
+but sized it by the bytes to keep, not the bytes to shave. The remainder
+then overlapped the entries after it, or left a gap. A later read of the
+whole register stopped at the oversized remainder and skipped the bytes
+stored after it, so the op-use model deleted that store as unused. For
+example, after r0 = r1; r0[0,8] = b; r0[24,32] = w on a big-endian
+target, the JIT lost the byte b. On x86, a dword stored at the top of
+XMM0 was lost when a byte was then stored inside the rest of it.
+
+Tests: testStoreInsideRemainingPart; in X86JitCodeGeneratorTest,
+testX86StoreInsideRemainingPart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../emu/jit/analysis/JitDataFlowState.java    |  7 +++++-
+ .../gen/AbstractToyJitCodeGeneratorTest.java  | 25 +++++++++++++++++++
+ .../emu/jit/gen/X86JitCodeGeneratorTest.java  | 21 ++++++++++++++++
+ 3 files changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowState.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowState.java
+index 17043bb0d2..662956bfcf 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowState.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/analysis/JitDataFlowState.java
+@@ -129,7 +129,12 @@ public class JitDataFlowState implements PcodeExecutorState<JitVal> {
+ 			if (truncRightEntry != null) {
+ 				long entStart = truncRightEntry.getKey();
+ 				map.remove(entStart);
+-				int shave = (int) (endOf(truncRightEntry) - end);
++				/**
++				 * Keep [end, endOf), i.e., shave everything left of end. The kept part is re-keyed at
++				 * end, so its size must be exactly what remains past end, or it will overlap (and
++				 * hide) the following entries, or leave a gap.
++				 */
++				int shave = (int) (end - entStart);
+ 				JitVal entVal = truncRightEntry.getValue();
+ 				Varnode truncVn = new Varnode(space.getAddress(entStart), entVal.size());
+ 				JitVal truncVal = arithmetic.truncFromLeft(truncVn, shave, entVal);
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+index 930f1ef9f9..b71bc873e3 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/AbstractToyJitCodeGeneratorTest.java
+@@ -108,6 +108,31 @@ public abstract class AbstractToyJitCodeGeneratorTest extends AbstractJitCodeGen
+ 			new Case("only", "", List.of(ev("r0", "0xffffffff12ffffff")))));
+ 	}
+ 
++	@Test
++	public void testStoreInsideRemainingPart() throws Exception {
++		/**
++		 * A store strictly inside what remains of an earlier value keeps the rest of that value,
++		 * and the bytes stored after it, in place. In each register, the byte stored second is at
++		 * the highest offset: r0 tests big endian, r3 little endian.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				r0 = r1;
++				r0[0,8] = r2:1;
++				r0[24,32] = r2:4;
++				r3 = r1;
++				r3[56,8] = r2:1;
++				r3[8,32] = r2:4;
++				"""),
++			List.of(
++				new Case("only", """
++						r1 = 0x0011223344556677;
++						r2 = 0x8899aabbccddeeff;
++						""",
++					List.of(
++						ev("r0", "0x00ccddeeff5566ff"),
++						ev("r3", "0xff1122ccddeeff77")))));
++	}
++
+ 	@Test
+ 	public void testPartsOfVariablesUsedWhole() throws Exception {
+ 		/**
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
+index 5b314f805b..a686613126 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/X86JitCodeGeneratorTest.java
+@@ -95,6 +95,27 @@ public class X86JitCodeGeneratorTest extends AbstractJitCodeGeneratorTest {
+ 						ev("XMM7", "0xa5a5a5ffffffffffffbc2d1e0fa5a5a5")))));
+ 	}
+ 
++	@Test
++	public void testX86StoreInsideRemainingPart() throws Exception {
++		/**
++		 * As PINSRD then PINSRB: after a dword is stored at the top of XMM0, a byte stored inside
++		 * the rest of it must not lose the dword.
++		 */
++		runEquivalenceTest(translateSleigh(getLanguageID(), """
++				XMM0 = XMM1;
++				XMM0[96,32] = EBX;
++				XMM0[64,8] = CL;
++				"""),
++			List.of(
++				new Case("only", """
++						XMM1[0,64] = 0x8899aabbccddeeff; XMM1[64,64] = 0x0011223344556677;
++						RBX = 0xfedcba9876543210;
++						RCX = 0x0123456789abcdef;
++						""",
++					List.of(
++						ev("XMM0", "0x76543210445566ef8899aabbccddeeff")))));
++	}
++
+ 	@Test
+ 	public void testX86ShiftsOfMpIntParts() throws Exception {
+ 		/**
+-- 
+2.43.0
+

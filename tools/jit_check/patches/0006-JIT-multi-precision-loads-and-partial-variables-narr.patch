@@ -1,8 +1,8 @@
 From fc9bc4434c2594cebe4052f90ac847a9a0638c40 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 18 Dec 2026 23:07:58 +0000
-Subject: [PATCH 6/6] JIT: multi-precision loads and partial variables; narrow
- temporaries
+Subject: [PATCH 06/13] JIT: multi-precision loads and partial variables;
+ narrow temporaries
 
 - A LOAD used as a double read only 4 of its 8 bytes before converting
   them, which failed with "Size mismatch". It now reads all 8.
