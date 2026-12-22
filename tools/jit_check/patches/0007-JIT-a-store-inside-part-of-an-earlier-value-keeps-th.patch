@@ -1,7 +1,7 @@
 From 00300d61fd777ac6ef0f60773fc1ab3baec693d1 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 18 Dec 2026 23:42:53 +0000
-Subject: [PATCH 07/10] JIT: a store inside part of an earlier value keeps the
+Subject: [PATCH 07/13] JIT: a store inside part of an earlier value keeps the
  rest of it
 
 When a store fell strictly inside one definition entry of a register,

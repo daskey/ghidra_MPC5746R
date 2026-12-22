@@ -1,7 +1,7 @@
 From 79823850c7fbc8fd47a2251d6d8d36f1601cf507 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 19 Dec 2026 00:26:07 +0000
-Subject: [PATCH 10/10] JIT: a register load or store at a computed offset
+Subject: [PATCH 10/13] JIT: a register load or store at a computed offset
 
 The passage keeps registers and uniques in JVM locals, but a LOAD or
 STORE in the register or unique space at an offset computed at run

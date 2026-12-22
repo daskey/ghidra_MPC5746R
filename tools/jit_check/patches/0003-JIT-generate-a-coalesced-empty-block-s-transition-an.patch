@@ -1,7 +1,7 @@
 From b428b81a494e9b6dfcfb99bc8d4f177458a58ce0 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 18 Dec 2026 23:07:58 +0000
-Subject: [PATCH 03/10] JIT: generate a coalesced empty block's transition and
+Subject: [PATCH 03/13] JIT: generate a coalesced empty block's transition and
  the code after it
 
 A block whose ops are all unused, and which can only fall through, is

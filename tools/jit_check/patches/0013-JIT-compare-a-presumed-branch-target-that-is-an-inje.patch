@@ -1,0 +1,72 @@
+From 8e769ea2bd8992ce2b7ce2eaa6d4c0cc382923ec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 05:34:11 +0000
+Subject: [PATCH 13/13] JIT: compare a presumed branch target that is an inject
+ by its own address
+
+Where the target of an indirect branch was folded, then invalidated, the
+generated code compares the actual target with the folded one. It took the
+folded address from the sequence number of the op there, which for an injected
+op is NO_ADDRESS. So the internal branch was never taken for a target that has
+an inject, and a branch to address 0 went to that inject instead.
+
+It now takes the address where the op was decoded.
+
+Test: testMissedBranchIndToZeroNotTakenForInject.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taozFuCfGL6AkUfCjZ8
+---
+ .../pcode/emu/jit/gen/op/BranchIndOpGen.java  |  3 ++-
+ .../jit/gen/FoldingJitCodeGeneratorTest.java  | 23 +++++++++++++++++++
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/BranchIndOpGen.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/BranchIndOpGen.java
+index c13141249e..47cea6478e 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/BranchIndOpGen.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/op/BranchIndOpGen.java
+@@ -114,7 +114,8 @@ public enum BranchIndOpGen implements OpGen<JitBranchIndOp> {
+ 				Local<TRef<THIS>> localThis, RetReq<TRef<EntryPoint>> retReq,
+ 				JitCodeGenerator<THIS> gen, JitBranchIndOp op, RIntBranch branch, JitBlock block) {
+ 			RIndBranch indBranch = branch.toIndBranch();
+-			Address intTarget = branch.to().getSeqnum().getTarget();
++			// NB. Not its sequence number's: injected ops have NO_ADDRESS there
++			Address intTarget = gen.getAddressForOp(branch.to());
+ 			PcGen targetGen = PcGen.loadTarget(localThis, gen, op.target());
+ 			try (SubScope ss = em.rootScope().sub()) {
+ 				Local<TLong> localTarget = ss.decl(Types.T_LONG, "target");
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+index e4a8c77573..ca8353d429 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+@@ -414,4 +414,27 @@ public class FoldingJitCodeGeneratorTest extends AbstractJitCodeGeneratorTest {
+ 		assertEquals(7, tr.getLongRegVal("r1"));
+ 		assertEquals(9, tr.getLongRegVal("r3"));
+ 	}
++
++	@Test
++	public void testMissedBranchIndToZeroNotTakenForInject() throws Exception {
++		/**
++		 * As above, but the folded target has an inject, whose ops have no address of their own,
++		 * and the second return goes to 0.
++		 */
++		Translation tr = translateLang(getLanguageID(), 0x00400000, """
++				imm r2,#0
++				imm r2,#0
++				imm r1,#7
++				br r0
++				""", Map.ofEntries(
++			Map.entry(0x00400000L, "r0 = 0x00400002; r3 = 0; goto 0x00400004;"),
++			Map.entry(0x00400002L, """
++					r0 = 0;
++					r3 = r3 + 1;
++					if (r3 != 2) goto 0x00400004;
++					emu_exec_decoded();
++					""")));
++		assertEquals(0, tr.runClean());
++		assertEquals(1, tr.getLongRegVal("r3"));
++	}
+ }
+-- 
+2.43.0
+

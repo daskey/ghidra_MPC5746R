@@ -1,7 +1,7 @@
 From 5a2419529f8d220aadeb6f343009756dfb374b64 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 18 Dec 2026 23:07:58 +0000
-Subject: [PATCH 04/10] JIT: multi-precision subtract, divide, signed compare
+Subject: [PATCH 04/13] JIT: multi-precision subtract, divide, signed compare
  and mixed shifts
 
 - INT_SUB sign-extended each 32-bit leg before subtracting in a long, so

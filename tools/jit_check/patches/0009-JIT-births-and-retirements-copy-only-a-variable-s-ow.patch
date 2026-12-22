@@ -1,7 +1,7 @@
 From 4fad2c8179a3dfa33ad106aae5043e3c35b1beed Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 19 Dec 2026 00:11:19 +0000
-Subject: [PATCH 09/10] JIT: births and retirements copy only a variable's own
+Subject: [PATCH 09/13] JIT: births and retirements copy only a variable's own
  bytes
 
 The legs of a multi-precision local are whole ints, declared from the
