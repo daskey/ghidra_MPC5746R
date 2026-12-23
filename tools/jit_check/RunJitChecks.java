@@ -105,6 +105,10 @@ public class RunJitChecks extends GhidraScript {
 		{ "return to zero", "r5 = 0; LR = 0x10000002; goto 0x10000004;",
 			"LR = 0; r5 = r5 + 1; if (r5 != 2) goto 0x10000004; goto 0x10000006;",
 			"return [LR];" },
+		// A branch over more than a short jump reaches (some 48 KB of the 64 KB a method holds):
+		// the classfile writer has the passage's method generated a second time, with long jumps
+		{ "second generation", "if (r4 == 0x1000) goto <a>; " + "r5 = r5 * 3 + r6; ".repeat(750) +
+			"<a>" },
 	};
 
 	/** The values of r4 each case runs from */
