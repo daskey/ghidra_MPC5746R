@@ -9,14 +9,16 @@ the module's SLEIGH does not work around them.
 
 `patches/` corrects them in Ghidra's source, together with the other faults that running random
 p-code, and then a whole firmware's functions, in both emulators found in the JIT. There are
-thirteen patches, one commit each on 795a611, and each adds tests to Ghidra's JIT test suite.
-`RunJitChecks.java` shows each fault in a line or a few of e200 p-code, run in both emulators.
+fourteen patches, one commit each on 795a611, and each of the first thirteen adds tests to Ghidra's
+JIT test suite. `RunJitChecks.java` shows each fault in a line or a few of e200 p-code, run in both
+emulators.
 
 ## The faults
 
 Only the first patch changes results of the module's tests (see below), which run one instruction
-at a time. The eleventh and twelfth change what whole functions compute. The others correct p-code
-that neither reaches, and `RunJitChecks.java` reaches it with p-code of its own.
+at a time. The eleventh and twelfth change what whole functions compute, and the fourteenth lets
+the JIT translate the longest of them at all. The others correct p-code that neither reaches, and
+`RunJitChecks.java` reaches it with p-code of its own.
 
 ### 1. Narrow parts, constants and wide signed comparisons
 
@@ -234,6 +236,22 @@ operation was decoded.
 
 Test: `testMissedBranchIndToZeroNotTakenForInject` in `FoldingJitCodeGeneratorTest`.
 
+### 14. A method generated a second time
+
+`0014-JIT-a-run-method-generated-a-second-time-gets-labels.patch`
+
+The JIT writes a passage as one JVM method, through the JDK's classfile API. A JVM branch holds a
+16-bit offset. Where a branch of the method reaches further (the method is then longer than
+32 KB), the API calls the generator a second time, with a new code builder, to write the jumps
+long. The generator kept the label of each block and its exception handlers from the first call,
+and a label belongs to the builder that made it, so the API refused them: the JIT threw
+`IllegalStateException: Unexpected label context` and translated no such passage. The patch has
+each call make its labels and handlers anew.
+
+A method holds 64 KB at most, so the fault shows only in passages of 32 to 64 KB of bytecode: a
+long function, or one with p-code injected at many of its instructions. The patch adds no test to
+Ghidra's suite. `RunJitChecks.java` has a case (`second generation`).
+
 ## What the faults change for the e200
 
 On Ghidra at 795a611, with the tests' arguments in their READMEs:
@@ -272,7 +290,10 @@ computed one. And the tests run one instruction at a time, so they call no subro
 
 Whole functions do. On 2,131 functions of an engine ECU's firmware, each from 12 sets of random
 inputs, the JIT with only the first ten patches left other results in memory than `PcodeEmulator`
-in 56 of them. With all thirteen, it does in none.
+in 56 of them. With the first thirteen, it does in none. The fourteenth changes no result: without
+it the JIT throws when it translates a passage too long for a short jump, as it did for 6 of the
+13,381 functions of that firmware, and for many more once p-code is injected at each instruction
+that reads a float.
 
 ## Not covered
 
@@ -305,7 +326,8 @@ python -c "open('blank.bin', 'wb').write(bytes(0x1000))"
 
 Each case runs from four values of r4. The script prints each run whose results differ between
 the emulators, with the exception if the JIT throws one, a count for each group of cases and a
-total, and it fails if any run differs. On Ghidra at 795a611, 139 of the 168 runs differ:
+total, and it fails if any run differs. On Ghidra at 795a611, 139 of the 168 runs of the groups of
+the first thirteen patches differ:
 
 | Group | Patch | Runs that differ |
 |---|---|---|
@@ -325,8 +347,13 @@ total, and it fails if any run differs. On Ghidra at 795a611, 139 of the 168 run
 | missed return | 12 | 4 of 4 |
 | return to zero | 13 | 4 of 4 |
 
-With the patches, none differ. Each group agrees from the last of its patches on: with only the
-first six, 45 runs differ, then 37, 26, 25, 11, 8, 4 and 0 as each of the others is added.
+With those patches, none of them differ. Each group agrees from the last of its patches on: with
+only the first six, 45 runs differ, then 37, 26, 25, 11, 8, 4 and 0 as each of the next seven is
+added.
+
+The group of the fourteenth patch, `second generation`, has 4 runs more. It was run on Ghidra
+with the first thirteen patches, where all 4 differ (the JIT throws), and not at 795a611. With all
+fourteen, none of the 172 runs differ.
 
 ## Applying the patches
 
@@ -342,5 +369,6 @@ gradle buildGhidra
 `git apply` takes them too, in the same order. Then install the extension into the new build.
 The patches change only the JIT's classes in `Ghidra/Framework/Emulation`, and add tests to
 `Ghidra/Framework/Emulation/src/test` and `Ghidra/Test/IntegrationTest/src/test.slow`. The JIT's
-tests in those two pass after each patch: with all thirteen, 790 run (16 ignored, as at 795a611)
-and none fail.
+tests in those two pass after each of the first thirteen patches: with those, 790 run (16 ignored,
+as at 795a611) and none fail. They were not run with the fourteenth, which changes one method of
+the generator and adds no test.

@@ -1,0 +1,51 @@
+From f721694f3a62cd2e101551d6f0f42f3a54da0c1a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 06:40:07 +0800
+Subject: [PATCH 14/14] JIT: a run method generated a second time gets labels
+ of its own
+
+The classfile writer builds a method's code by calling the generator's
+handler. Where a branch of the method reaches further than a short jump
+holds (the method runs past 32 KB), it calls the handler a second time,
+with a new code builder, to write the jumps long. A label belongs to the
+builder that made it. The generator kept each block's label and each
+exception handler across the two calls, so the second placed and branched
+to labels of the first, and the writer refused them:
+
+    IllegalStateException: Unexpected label context CodeBuilder[..] in
+    =CodeBuilder[..]
+
+So no passage whose run method needs a long jump was translated. Each call
+of the handler now makes the labels and the exception handlers anew.
+
+No test in Ghidra's suite. The processor module's RunJitChecks.java has the
+case (second generation).
+
+Co-Authored-By: Claude Mythos 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ch2taoHSEv9UfmwACrUt2d
+---
+ .../java/ghidra/pcode/emu/jit/gen/JitCodeGenerator.java   | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/JitCodeGenerator.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/JitCodeGenerator.java
+index a06e47a2..5f43983e 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/JitCodeGenerator.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/gen/JitCodeGenerator.java
+@@ -1425,6 +1425,14 @@ public class JitCodeGenerator<THIS extends JitCompiledPassage> {
+ 				if (DEEP_TRACE) {
+ 					System.err.println("Generate: run() {");
+ 				}
++				/**
++				 * The classfile writer calls this a second time, with a new code builder, when a
++				 * branch of the method reaches further than a short jump: a label belongs to the
++				 * builder that made it, so those of the first attempt cannot be placed or
++				 * branched to in the second.
++				 */
++				blockLabels.clear();
++				excHandlers.clear();
+ 				var p = new Object() {
+ 					Local<TRef<THIS>> this_;
+ 					Local<TInt> blockId;
+-- 
+2.56.1
+
