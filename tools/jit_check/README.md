@@ -9,15 +9,16 @@ the module's SLEIGH does not work around them.
 
 `patches/` corrects them in Ghidra's source, together with the other faults that running random
 p-code, and then a whole firmware's functions, in both emulators found in the JIT. There are
-fourteen patches, one commit each on 795a611, and each of the first thirteen adds tests to Ghidra's
-JIT test suite. `RunJitChecks.java` shows each fault in a line or a few of e200 p-code, run in both
+fifteen patches, one commit each on 795a611, and all but the fourteenth add tests to Ghidra's JIT
+test suite. `RunJitChecks.java` shows each fault in a line or a few of e200 p-code, run in both
 emulators.
 
 ## The faults
 
 Only the first patch changes results of the module's tests (see below), which run one instruction
-at a time. The eleventh and twelfth change what whole functions compute, and the fourteenth lets
-the JIT translate the longest of them at all. The others correct p-code that neither reaches, and
+at a time. The eleventh and twelfth change what whole functions compute, the fourteenth lets the
+JIT translate the longest of them at all, and the fifteenth keeps what one function's run leaves in
+the emulator from changing a later run. The others correct p-code that neither reaches, and
 `RunJitChecks.java` reaches it with p-code of its own.
 
 ### 1. Narrow parts, constants and wide signed comparisons
@@ -252,6 +253,31 @@ A method holds 64 KB at most, so the fault shows only in passages of 32 to 64 KB
 long function, or one with p-code injected at many of its instructions. The patch adds no test to
 Ghidra's suite. `RunJitChecks.java` has a case (`second generation`).
 
+### 15. The target of a branch that stays constant
+
+`0015-JIT-re-validate-the-target-of-an-indirect-branch-tha.patch`
+
+The check of the eleventh patch follows the passage's branches from its start, and at every entry
+of the passage it lets go of all constants. It did not follow an indirect branch whose target is
+still constant when the check gets there. It went on with whatever code had been decoded next
+instead. So the target, and all that only it leads to, kept the constants with which the decoder
+first came there. That is right for that way in, but the target is an entry of the passage, too,
+and a later jump there from other code ran with the first way's constants:
+
+```
+10000000: r6 = 3; if (r4 == 1) goto 0x10000004; local t:4 = 0x10000002; goto [t];
+10000002: r5 = r5 + r6; ...
+```
+
+Entered at 0x10000002 with r6 = 5, r5 rose by 3. Any `mtctr` and `bctr` to a fixed address can do
+this, and so can injected p-code that ends with such a branch. The JIT keeps its passages for as
+long as the emulator lives, so what a function computed depended on what had run before it. In a
+firmware's functions this showed as an endless loop: one function's passage, with a wait skipped by
+injected p-code, kept a register of its own for the code after it, and other functions that came
+there later never ended. The patch follows the branch whether or not its target is still constant.
+
+Test: `testNotFoldedAtTargetOfConstantBranchInd` in `FoldingJitCodeGeneratorTest`.
+
 ## What the faults change for the e200
 
 On Ghidra at 795a611, with the tests' arguments in their READMEs:
@@ -293,7 +319,9 @@ inputs, the JIT with only the first ten patches left other results in memory tha
 in 56 of them. With the first thirteen, it does in none. The fourteenth changes no result: without
 it the JIT throws when it translates a passage too long for a short jump, as it did for 6 of the
 13,381 functions of that firmware, and for many more once p-code is injected at each instruction
-that reads a float.
+that reads a float. The fifteenth matters where one emulator runs many functions in turn: with the
+first fourteen, whether some of that firmware's functions came to an end depended on which had run
+before them.
 
 ## Not covered
 
@@ -351,9 +379,9 @@ With those patches, none of them differ. Each group agrees from the last of its 
 only the first six, 45 runs differ, then 37, 26, 25, 11, 8, 4 and 0 as each of the next seven is
 added.
 
-The group of the fourteenth patch, `second generation`, has 4 runs more. It was run on Ghidra
-with the first thirteen patches, where all 4 differ (the JIT throws), and not at 795a611. With all
-fourteen, none of the 172 runs differ.
+The groups of the last two patches have 4 runs each and were not run at 795a611. All 4 of
+`second generation` differ with the first thirteen patches (the JIT throws), and all 4 of `constant
+target` with the first fourteen. With all fifteen, none of the 176 runs differ.
 
 ## Applying the patches
 
@@ -370,5 +398,8 @@ gradle buildGhidra
 The patches change only the JIT's classes in `Ghidra/Framework/Emulation`, and add tests to
 `Ghidra/Framework/Emulation/src/test` and `Ghidra/Test/IntegrationTest/src/test.slow`. The JIT's
 tests in those two pass after each of the first thirteen patches: with those, 790 run (16 ignored,
-as at 795a611) and none fail. They were not run with the fourteenth, which changes one method of
-the generator and adds no test.
+as at 795a611) and none fail. With all fifteen, the JIT's 20 test classes were run by themselves,
+with Java's assertions off: 796 tests, none fail. With assertions on,
+`testRetireLegPastVariable` and `testX86RetireLegPastVariable` of the ninth patch stop at one in
+`JitAllocationModel` that expects a value over several variables to be longer than 4 bytes. The
+code after it handles the shorter ones, and those tests' results are right.
