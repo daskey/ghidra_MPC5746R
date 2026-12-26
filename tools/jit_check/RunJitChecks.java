@@ -109,6 +109,15 @@ public class RunJitChecks extends GhidraScript {
 		// the classfile writer has the passage's method generated a second time, with long jumps
 		{ "second generation", "if (r4 == 0x1000) goto <a>; " + "r5 = r5 * 3 + r6; ".repeat(750) +
 			"<a>" },
+		// A branch to a constant address, with other code decoded between it and its target. The
+		// passage folds r6 = 3 at the target, which is then entered again with another r6. The
+		// rounds are counted in memory, which is not folded
+		{ "constant target", "r5 = 0; r6 = 3; *:4 0x10000100:4 = 0:4; *:4 0x10000104:4 = 0:4; " +
+			"if (r4 == 1) goto 0x10000004; local t:4 = 0x10000002; goto [t];",
+			"local m:4 = *:4 0x10000100:4; *:4 0x10000100:4 = m + 1; r5 = r5 + r6; " +
+				"if (m == 1) goto 0x10000006; r6 = 5; " +
+				"local n:4 = 0x10000002 + *:4 0x10000104:4; goto [n];",
+			"r5 = 1;" },
 	};
 
 	/** The values of r4 each case runs from */

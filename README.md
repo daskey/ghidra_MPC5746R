@@ -636,9 +636,9 @@ and zero extension instructions, and `sthbrx` when rS is rB) and 1,996 of the 15
 halfword multiply-accumulates and many saturation tests). The cause is two faults in
 Ghidra's JIT, in how it extends values narrower than a JVM `int` or `long`. The same p-code is
 right in the interpreter, and the module's SLEIGH does not work around them.
-`tools/jit_check/` has fourteen patches to Ghidra's source that correct them, together with the
+`tools/jit_check/` has fifteen patches to Ghidra's source that correct them, together with the
 other faults that running random p-code and a firmware's own functions in both emulators found in
-the JIT, all but the last with tests in Ghidra's JIT test suite. Its script shows each fault in a
+the JIT, all but one with tests in Ghidra's JIT test suite. Its script shows each fault in a
 few lines of e200 p-code. With the patches, the JIT's results are the interpreter's in all three
 tests.
 

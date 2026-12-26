@@ -1,0 +1,108 @@
+From f23562186dbd0e07228e9b4bb0bd50463f821ff7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 16:37:00 +0800
+Subject: [PATCH 15/15] JIT: re-validate the target of an indirect branch that stays
+ constant
+
+After decode, the re-validator goes over the passage's blocks along its
+branches and drops the constants that do not hold on every way in. An entry
+of the passage is entered with none. For an indirect branch whose target is
+still constant it called branchToAddress, which only the decoder overrides:
+the target was not queued, and the interpreter ran on into whatever stride
+was decoded next. So the target's block, and all that is reached only
+through it, kept the constants folded during decode. Such a block is also an
+entry of the passage, and a later entry from outside then ran with the
+registers' values of the first way in.
+
+The branch is now followed whether or not its target is still constant, and
+the interpreter stops there, as at the other branches.
+
+The test runs the target's block from both ways in.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../emu/jit/folding/FoldRevalidator.java      | 13 +++++++
+ .../jit/gen/FoldingJitCodeGeneratorTest.java  | 38 +++++++++++++++++++
+ 2 files changed, 51 insertions(+)
+
+diff --git a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldRevalidator.java b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldRevalidator.java
+index 8bdf8ec2..a4c82599 100644
+--- a/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldRevalidator.java
++++ b/Ghidra/Framework/Emulation/src/main/java/ghidra/pcode/emu/jit/folding/FoldRevalidator.java
+@@ -161,6 +161,19 @@ public class FoldRevalidator {
+ 			frame.finishAsBranch();
+ 		}
+ 
++		/**
++		 * {@inheritDoc}
++		 * <p>
++		 * The target may still be constant. The decoder has followed the branch in either case, so
++		 * the target's block is re-validated in either case, and the interpreter stops here.
++		 */
++		@Override
++		protected void doFoldIndirectBranch(PcodeOp op, PcodeFrame frame) {
++			recordFolded(op, OPIDX_BRANCH_TARGET,
++				state.getVar(getIndirectBranchTarget(op), reason));
++			doExecuteIndirectBranch(op, frame);
++		}
++
+ 		@Override
+ 		protected void doExecuteIndirectBranch(PcodeOp op, PcodeFrame frame) {
+ 			// Don't worry whether the target is still a valid constant at this point.
+diff --git a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+index ca8353d4..be22549c 100644
+--- a/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
++++ b/Ghidra/Test/IntegrationTest/src/test.slow/java/ghidra/pcode/emu/jit/gen/FoldingJitCodeGeneratorTest.java
+@@ -30,6 +30,7 @@ import ghidra.app.plugin.processors.sleigh.SleighLanguage;
+ import ghidra.pcode.emu.jit.JitConfiguration;
+ import ghidra.pcode.emu.jit.analysis.JitTypeModel;
+ import ghidra.pcode.emu.jit.analysis.JitVarScopeModel;
++import ghidra.pcode.emu.jit.gen.tgt.JitCompiledPassage.EntryPointPrototype;
+ import ghidra.pcode.exec.PcodeProgram;
+ import ghidra.program.model.lang.Endian;
+ import ghidra.program.model.lang.LanguageID;
+@@ -437,4 +438,41 @@ public class FoldingJitCodeGeneratorTest extends AbstractJitCodeGeneratorTest {
+ 		assertEquals(0, tr.runClean());
+ 		assertEquals(1, tr.getLongRegVal("r3"));
+ 	}
++
++	@Test
++	public void testNotFoldedAtTargetOfConstantBranchInd() throws Exception {
++		/**
++		 * The branch to [t] stays constant throughout, and 0x00400004 is decoded before its target.
++		 * The target is an entry of the passage, too, so what is computed from r2 there must not be
++		 * folded, though the only way to it in the passage brings r2 = 3.
++		 */
++		Translation tr = translateLang(getLanguageID(), 0x00400000, """
++				imm r2,#3
++				add r1,r2
++				br r0
++				""", Map.ofEntries(
++			Map.entry(0x00400000L, """
++					r2 = 3;
++					if (r3 != 0) goto 0x00400004;
++					local t:8 = 0x00400002;
++					goto [t];
++					""")));
++		tr.setLongRegVal("r0", 0x00401000);
++		tr.setLongRegVal("r1", 1);
++		assertEquals(0x00401000, tr.runClean());
++		assertEquals(4, tr.getLongRegVal("r1"));
++
++		EntryPointPrototype target = tr.passageCls()
++				.getBlockEntries()
++				.entrySet()
++				.stream()
++				.filter(e -> e.getKey().address.getOffset() == 0x00400002)
++				.map(e -> e.getValue())
++				.findAny()
++				.orElseThrow();
++		tr.setLongRegVal("r1", 1);
++		tr.setLongRegVal("r2", 5);
++		target.createInstance(tr.thread()).run();
++		assertEquals(6, tr.getLongRegVal("r1"));
++	}
+ }
+-- 
+2.98.0
+
